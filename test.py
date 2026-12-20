@@ -54,12 +54,14 @@ def parse_args(argv=None):
     parser.add_argument('--collision_dist', type=float, default=DEFAULT_COLLISION_DIST,
                         help='robot-pedestrian distance in metres that counts as a collision (default: %(default)s)')
     parser.add_argument('--plot_dir', help='save a plot of one test scene per checkpoint here')
-    parser.add_argument('--plot_scene', type=int, default=0,
-                        help='index of the test scene to plot (default: %(default)s)')
+    parser.add_argument('--plot_scene', type=int,
+                        help='index of the test scene to plot with --plot_dir (default: 0)')
     parser.add_argument('--seed', type=int, default=0, help='seed for the sampled futures (default: %(default)s)')
     opts = parser.parse_args(argv)
     if opts.samples < 1:
         parser.error('--samples must be at least 1')
+    if opts.plot_scene is not None and not opts.plot_dir:
+        parser.error('--plot_scene needs --plot_dir')
     return opts
 
 
@@ -188,12 +190,13 @@ def plot_scene(model, scene, obs_len, title, path):
 
 
 def plot(model, dataset, opts, name, obs_len):
-    if not 0 <= opts.plot_scene < len(dataset):
-        raise SystemExit(f'--plot_scene {opts.plot_scene} is out of range: the test split has {len(dataset)} scenes')
+    index = 0 if opts.plot_scene is None else opts.plot_scene
+    if not 0 <= index < len(dataset):
+        raise SystemExit(f'--plot_scene {index} is out of range: the test split has {len(dataset)} scenes')
     os.makedirs(opts.plot_dir, exist_ok=True)
-    path = os.path.join(opts.plot_dir, f'{name}_scene{opts.plot_scene}.png')
-    scene = [item.unsqueeze(0) for item in dataset[opts.plot_scene]]
-    shift = plot_scene(model, scene, obs_len, f'{name}: test scene {opts.plot_scene}', path)
+    path = os.path.join(opts.plot_dir, f'{name}_scene{index}.png')
+    scene = [item.unsqueeze(0) for item in dataset[index]]
+    shift = plot_scene(model, scene, obs_len, f'{name}: test scene {index}', path)
     print(f'  saved {path}; the alternative plan moved the predicted end points by {shift:.2f} m on average')
 
 
