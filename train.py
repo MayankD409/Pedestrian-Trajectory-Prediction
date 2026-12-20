@@ -130,11 +130,19 @@ model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
                       seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
                       kernel_size=args.kernel_size, robot_rnn=args.robot_rnn)
 
-# Log the model graph with a real scene, so its shapes follow the data and args.
+# Log the model graph, traced on a real scene so its shapes follow the data and
+# args. Trace in eval mode, so the BatchNorm statistics are left alone, and
+# without oneDNN, whose LSTM kernel fails when the trace is replayed. The graph
+# is only a picture: if tracing fails, say why and train anyway.
 _, _, _, _, _, _, V_obs, A_obs, _, _, robot_traj = dset_train[0]
-with warnings.catch_warnings():
-    warnings.simplefilter('ignore')  # tracing warns about the model's shape checks and its own deprecation
-    writer.add_graph(model, (V_obs.permute(2, 0, 1).unsqueeze(0), A_obs, robot_traj.unsqueeze(0)))
+model.eval()
+try:
+    with warnings.catch_warnings(), onednn_disabled():
+        warnings.simplefilter('ignore')  # tracing warns about the model's shape checks and its own deprecation
+        writer.add_graph(model, (V_obs.permute(2, 0, 1).unsqueeze(0), A_obs, robot_traj.unsqueeze(0)))
+except Exception as err:
+    print(f'Skipping the TensorBoard model graph: tracing failed with {type(err).__name__}: {err}',
+          file=sys.stderr)
 
 #Training settings 
 

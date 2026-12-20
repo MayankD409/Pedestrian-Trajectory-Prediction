@@ -162,10 +162,11 @@ DEFAULT_ROBOT_HIDDEN = {"gru": 16, "lstm": 32, "rnn": 32}
 
 
 @contextmanager
-def _onednn_disabled():
+def onednn_disabled():
     """Run without oneDNN. Its CPU LSTM kernel fails ("could not create a
     primitive") on a batch of one in no-grad mode on some builds (seen with
-    torch 2.16 on Apple silicon), and evaluation runs one scene at a time."""
+    torch 2.16 on Apple silicon). Evaluation runs one scene at a time, and
+    tracing replays the model in no-grad mode."""
     enabled = torch.backends.mkldnn.enabled
     torch.backends.mkldnn.enabled = False
     try:
@@ -196,7 +197,7 @@ class RobotPathEncoder(nn.Module):
 
     def forward(self, robot_path):
         steps = robot_path.permute(0, 2, 1)  # (N, T, C): batch first, as the RNN is built
-        with _onednn_disabled():
+        with onednn_disabled():
             outputs, _ = self.rnn(steps)  # (N, T, 2 * hidden): both directions at every step
         return self.fc(outputs)
 

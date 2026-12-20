@@ -38,14 +38,23 @@ def explain(result):
     return f"exit {result.returncode}\n--- stdout\n{result.stdout[-3000:]}\n--- stderr\n{result.stderr[-3000:]}"
 
 
-@pytest.fixture(scope="module")
-def trained_dir(tmp_path_factory):
-    work = tmp_path_factory.mktemp("toy")
+def toy_workdir(tmp_path_factory, name):
+    """A scratch directory laid out like the repo, with a toy dataset called 'toy'."""
+    work = tmp_path_factory.mktemp(name)
     for seed, split in enumerate(("train", "val", "test")):
         write_toy_split(work / "datasets" / "toy" / split / f"toy_{split}.txt", seed)
-    result = run_script("train.py", "--dataset", "toy", "--obs_seq_len", OBS_LEN,
-                        "--pred_seq_len", PRED_LEN, "--num_epochs", 2, "--batch_size", 4,
-                        "--tag", TAG, cwd=work)
+    return work
+
+
+def train(work, *args):
+    return run_script("train.py", "--dataset", "toy", "--obs_seq_len", OBS_LEN,
+                      "--pred_seq_len", PRED_LEN, "--batch_size", 4, *args, cwd=work)
+
+
+@pytest.fixture(scope="module")
+def trained_dir(tmp_path_factory):
+    work = toy_workdir(tmp_path_factory, "toy")
+    result = train(work, "--num_epochs", 2, "--tag", TAG)
     assert result.returncode == 0, explain(result)
     return work
 
@@ -69,3 +78,14 @@ def test_evaluation_without_checkpoints_says_what_is_missing(tmp_path):
     result = run_script("test.py", cwd=tmp_path)
     assert result.returncode != 0
     assert "No checkpoints" in result.stderr
+
+
+@pytest.mark.parametrize("robot_rnn", ["lstm", "rnn"])
+def test_the_other_robot_rnns_train_and_evaluate(tmp_path_factory, robot_rnn):
+    work = toy_workdir(tmp_path_factory, robot_rnn)
+    result = train(work, "--num_epochs", 1, "--robot_rnn", robot_rnn, "--tag", f"toy-{robot_rnn}")
+    assert result.returncode == 0, explain(result)
+    assert "Skipping the TensorBoard model graph" not in result.stderr, explain(result)
+    result = run_script("test.py", "--samples", 2, cwd=work)
+    assert result.returncode == 0, explain(result)
+    assert f"toy-{robot_rnn}" in result.stdout
