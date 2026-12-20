@@ -55,3 +55,17 @@ def test_training_saves_a_checkpoint(trained_dir):
     for name in ("val_best.pth", "args.pkl", "constant_metrics.pkl"):
         assert (run / name).is_file(), name
 
+
+def test_evaluation_runs_end_to_end(trained_dir):
+    result = run_script("test.py", "--samples", 3, "--plot_dir", "plots", cwd=trained_dir)
+    assert result.returncode == 0, explain(result)
+    assert TAG in result.stdout
+    for column in ("ADE", "FDE", "collisions", "ms/scene"):
+        assert column in result.stdout, column
+    assert list((trained_dir / "plots").glob(f"{TAG}*.png"))
+
+
+def test_evaluation_without_checkpoints_says_what_is_missing(tmp_path):
+    result = run_script("test.py", cwd=tmp_path)
+    assert result.returncode != 0
+    assert "No checkpoints" in result.stderr
