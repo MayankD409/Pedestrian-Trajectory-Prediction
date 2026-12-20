@@ -25,6 +25,7 @@ from utils import *
 from metrics import * 
 import pickle
 import argparse
+import warnings
 from torch import autograd
 import torch.optim.lr_scheduler as lr_scheduler
 from model import *
@@ -38,6 +39,8 @@ parser.add_argument('--output_size', type=int, default=5)
 parser.add_argument('--n_stgcnn', type=int, default=1,help='Number of ST-GCNN layers')
 parser.add_argument('--n_txpcnn', type=int, default=3, help='Number of TXPCNN layers')
 parser.add_argument('--kernel_size', type=int, default=3)
+parser.add_argument('--robot_rnn', default='gru', choices=sorted(ROBOT_RNNS),
+                    help='bidirectional RNN that encodes the robot path')
 
 #Data specifc paremeters
 parser.add_argument('--obs_seq_len', type=int, default=8)
@@ -108,7 +111,7 @@ loader_val = DataLoader(
         dset_val,
         batch_size=1, #This is irrelative to the args batch size parameter
         shuffle =False,
-        num_workers=1)
+        num_workers=0)  # worker processes would re-run this script under spawn (macOS, Windows)
 
 
 #Defining the model 
@@ -116,11 +119,13 @@ loader_val = DataLoader(
 model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
                       input_feat=args.input_size, output_feat=args.output_size, 
                       seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
-                      kernel_size=args.kernel_size)
+                      kernel_size=args.kernel_size, robot_rnn=args.robot_rnn)
 
-dummy_input = torch.randn(1, 2, 8, 7) 
-dummy_traj = torch.randn(1, 2, 20)
-writer.add_graph(model, (dummy_input, torch.ones(8, 7, 7), dummy_traj))  # Log model graph
+# Log the model graph with a real scene, so its shapes follow the data and args.
+_, _, _, _, _, _, V_obs, A_obs, _, _, robot_traj = dset_train[0]
+with warnings.catch_warnings():
+    warnings.simplefilter('ignore')  # tracing warns about the model's shape checks and its own deprecation
+    writer.add_graph(model, (V_obs.permute(2, 0, 1).unsqueeze(0), A_obs, robot_traj.unsqueeze(0)))
 
 #Training settings 
 
