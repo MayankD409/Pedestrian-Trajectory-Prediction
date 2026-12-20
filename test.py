@@ -14,6 +14,7 @@ import torch.distributions.multivariate_normal as torchdist
 from utils import * 
 from metrics import * 
 from model import social_stgcnn
+from collision import check_collision
 import copy
 import time
 import matplotlib
@@ -83,19 +84,6 @@ def plot_pedestrian_trajectories(V_y_rel_to_abs, V_pred_rel_to_abs, robot_traj, 
     plt.close()
 
     return robot_traj[:][:][:9]
-
-def check_collision(robot_traj, V_pred_rel_to_abs):
-    # Only check the last 12 timesteps of the robot trajectory and pedestrian predictions
-    for t in range(8, 20):
-        robot_position = robot_traj[:, :, t]
-        ped_t = t - 8  # Adjust the timestep for the pedestrian predictions
-        for ped in range(V_pred_rel_to_abs.shape[1]):
-            ped_position = V_pred_rel_to_abs[ped_t, ped, :]
-            if np.array_equal(robot_position, ped_position):
-                print(f'Collision detected at timestep {t} between robot and pedestrian {ped + 1}')
-                return True
-    return False
-
 
 def test(KSTEPS=20, constant_robot_traj = None, type = None, test_no = None):
     global loader_test,model
@@ -199,7 +187,7 @@ def test(KSTEPS=20, constant_robot_traj = None, type = None, test_no = None):
                 fde_ls[n].append(fde(pred,target,number_of))
 
             # Check for collisions
-            if check_collision(robot_traj, V_pred_rel_to_abs):
+            if check_collision(robot_traj[0, :, obs_seq_len:].T, V_pred_rel_to_abs):
                 print(f"Collision detected in batch {step} at sample {k}")
             
         # Concatenate the observed and predicted trajectory of pedestrian 4 at step 9
