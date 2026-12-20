@@ -63,8 +63,11 @@ parser.add_argument('--use_lrschd', action="store_true", default=False,
                     help='Use lr rate scheduler')
 parser.add_argument('--tag', default='3lyr-gru-eth-ct',
                     help='personal tag for the model ')
+parser.add_argument('--seed', type=int, default=0,
+                    help='seed for the initial weights and the shuffling')
                     
 args = parser.parse_args()
+torch.manual_seed(args.seed)
 
 # Create directory for logging
 checkpoint_dir = './checkpoint/' + args.tag + '/'
