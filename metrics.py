@@ -1,3 +1,8 @@
+# Copied unchanged from Social-STGCNN (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/metrics.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. The full notice is in
+# THIRD_PARTY_NOTICES.md.
+
 import os
 import math
 import sys

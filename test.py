@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# The evaluation protocol (sample futures from the predicted bivariate
+# Gaussians and keep each pedestrian's best for ADE/FDE) follows Social-STGCNN's
+# test.py (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/test.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. The full notice is in
+# THIRD_PARTY_NOTICES.md.
+
 """Evaluate the checkpoints train.py wrote on their dataset's test split.
 
 For each checkpoint directory (args.pkl and val_best.pth) this prints:

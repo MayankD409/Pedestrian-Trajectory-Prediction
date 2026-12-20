@@ -1,5 +1,11 @@
-
 #!/usr/bin/env python3
+# Adapted from Social-STGCNN's train.py (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/train.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. The full notice is in
+# THIRD_PARTY_NOTICES.md.
+#
+# Added in this repository: the robot path passed to the model, --robot_rnn,
+# --seed and TensorBoard logging.
 
 import os
 

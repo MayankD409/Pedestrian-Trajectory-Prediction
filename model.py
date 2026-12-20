@@ -1,3 +1,15 @@
+# Adapted from Social-STGCNN (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/model.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. ConvTemporalGraphical and
+# st_gcn are Social-STGCNN's adaptations of ST-GCN (Yan et al., AAAI 2018,
+# https://github.com/yysijie/st-gcn), "Copyright (c) 2018, Multimedia
+# Laboratary, The Chinese University of Hong Kong", BSD 2-Clause License.
+# The full notices are in THIRD_PARTY_NOTICES.md.
+#
+# Added in this repository: RobotPathEncoder and the robot-path branch of
+# social_stgcnn (robot encodings stacked with the ST-GCNN output before the
+# TXP-CNN, and with the TXP-CNN output before the conv1/conv2 fusion).
+
 from contextlib import contextmanager
 
 import torch
