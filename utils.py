@@ -51,7 +51,7 @@ def seq_to_graph(seq_,seq_rel,norm_lap_matr = True):
         step_ = seq_[:,:,s]
         step_rel = seq_rel[:,:,s]
         for h in range(len(step_)): 
-            V[s,h,:] = step_rel[h]
+            V[s,h,:] = step_rel[h].numpy()  # NumPy 2 deprecates writing a tensor into an array
             A[s,h,h] = 1
             for k in range(h+1,len(step_)):
                 l2_norm = anorm(step_rel[h],step_rel[k])
