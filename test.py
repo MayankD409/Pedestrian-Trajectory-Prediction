@@ -41,7 +41,7 @@ from torch.utils.data import DataLoader
 
 from collision import DEFAULT_COLLISION_DIST, check_collision
 from metrics import ade, fde, nodes_rel_to_nodes_abs, seq_to_nodes
-from model import social_stgcnn
+from model import ROBOT_INPUT, social_stgcnn
 from utils import TrajectoryDataset
 
 
@@ -78,6 +78,10 @@ def load_checkpoint(path):
     # code, so only evaluate checkpoints you made or trust.
     with open(os.path.join(path, 'args.pkl'), 'rb') as f:
         args = pickle.load(f)
+    if getattr(args, 'robot_input', None) != ROBOT_INPUT:
+        # The weights would load: the shapes did not change, only what they mean.
+        raise SystemExit(f'{path}: its robot branch was trained on the robot\'s world coordinates, '
+                         'before it read the path relative to each pedestrian. Retrain it with train.py.')
     model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
                           input_feat=args.input_size, output_feat=args.output_size,
                           seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
@@ -99,11 +103,11 @@ def load_test_split(args):
                              skip=1, norm_lap_matr=True)
 
 
-def predict(model, V_obs, A_obs, robot_traj):
+def predict(model, V_obs, A_obs, robot_traj, obs_traj):
     """One forward pass on one scene: ((pred steps, peds, 5) Gaussian parameters, seconds)."""
     start = time.perf_counter()
     with torch.no_grad():
-        V_pred, _ = model(V_obs.permute(0, 3, 1, 2), A_obs.squeeze(0), robot_traj)
+        V_pred, _ = model(V_obs.permute(0, 3, 1, 2), A_obs.squeeze(0), robot_traj, obs_traj)
     seconds = time.perf_counter() - start
     return V_pred.permute(0, 2, 3, 1).squeeze(0), seconds
 
@@ -126,7 +130,7 @@ def evaluate(model, dataset, obs_len, samples, collision_dist):
     sample_collisions = truth_collisions = 0
     for batch in DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0):
         obs_traj, _, _, _, _, _, V_obs, A_obs, V_tr, _, robot_traj = batch
-        V_pred, took = predict(model, V_obs, A_obs, robot_traj)
+        V_pred, took = predict(model, V_obs, A_obs, robot_traj, obs_traj)
         seconds.append(took)
         last_obs = seq_to_nodes(obs_traj.numpy())[-1]  # (peds, 2), metres
         truth = nodes_rel_to_nodes_abs(V_tr.squeeze(0).numpy(), last_obs)  # (pred steps, peds, 2)
@@ -162,7 +166,8 @@ def plot_scene(model, scene, obs_len, title, path):
     observed = seq_to_nodes(obs_traj.numpy())  # (obs steps, peds, 2)
     truth = nodes_rel_to_nodes_abs(V_tr.squeeze(0).numpy(), observed[-1])
     plans = {'real plan': robot_traj, 'alternative plan': straight_plan(robot_traj, obs_len, truth[-1, 0])}
-    means = {name: nodes_rel_to_nodes_abs(predict(model, V_obs, A_obs, plan)[0][:, :, 0:2].numpy(), observed[-1])
+    means = {name: nodes_rel_to_nodes_abs(predict(model, V_obs, A_obs, plan, obs_traj)[0][:, :, 0:2].numpy(),
+                                          observed[-1])
              for name, plan in plans.items()}
 
     fig, ax = plt.subplots(figsize=(8, 7))

@@ -4,8 +4,8 @@
 # Copyright (c) 2020 Abduallah Mohamed, MIT License. The full notice is in
 # THIRD_PARTY_NOTICES.md.
 #
-# Added in this repository: the robot path passed to the model, --robot_rnn,
-# --seed and TensorBoard logging.
+# Added in this repository: the robot path and the pedestrians' positions
+# passed to the model, --robot_rnn, --seed and TensorBoard logging.
 
 import os
 
@@ -73,6 +73,7 @@ parser.add_argument('--seed', type=int, default=0,
                     help='seed for the initial weights and the shuffling')
                     
 args = parser.parse_args()
+args.robot_input = ROBOT_INPUT  # saved in args.pkl, so test.py can tell what the robot branch read
 torch.manual_seed(args.seed)
 
 # Create directory for logging
@@ -134,12 +135,13 @@ model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
 # args. Trace in eval mode, so the BatchNorm statistics are left alone, and
 # without oneDNN, whose LSTM kernel fails when the trace is replayed. The graph
 # is only a picture: if tracing fails, say why and train anyway.
-_, _, _, _, _, _, V_obs, A_obs, _, _, robot_traj = dset_train[0]
+obs_traj, _, _, _, _, _, V_obs, A_obs, _, _, robot_traj = dset_train[0]
 model.eval()
 try:
     with warnings.catch_warnings(), onednn_disabled():
         warnings.simplefilter('ignore')  # tracing warns about the model's shape checks and its own deprecation
-        writer.add_graph(model, (V_obs.permute(2, 0, 1).unsqueeze(0), A_obs, robot_traj.unsqueeze(0)))
+        writer.add_graph(model, (V_obs.permute(2, 0, 1).unsqueeze(0), A_obs,
+                                 robot_traj.unsqueeze(0), obs_traj.unsqueeze(0)))
 except Exception as err:
     print(f'Skipping the TensorBoard model graph: tracing failed with {type(err).__name__}: {err}',
           file=sys.stderr)
@@ -202,7 +204,7 @@ def train(epoch):
         #V_obs = batch,seq,node,feat
         #V_obs_tmp = batch,feat,seq,node
         V_obs_tmp =V_obs.permute(0,3,1,2)
-        V_pred,_ = model(V_obs_tmp, A_obs.squeeze(), robot_traj)
+        V_pred,_ = model(V_obs_tmp, A_obs.squeeze(), robot_traj, obs_traj)
         if batch_count == 1:
             print('V_pred shape:', V_pred.shape)
         V_pred = V_pred.permute(0,2,3,1)
@@ -277,7 +279,7 @@ def vald(epoch):
         
         V_obs_tmp =V_obs.permute(0,3,1,2)
 
-        V_pred,_ = model(V_obs_tmp, A_obs.squeeze(), robot_traj)
+        V_pred,_ = model(V_obs_tmp, A_obs.squeeze(), robot_traj, obs_traj)
         
         V_pred = V_pred.permute(0,2,3,1)
         

@@ -16,11 +16,15 @@ def robot_paths(batch, steps=20, seed=0):
 
 
 def scene(batch=1, obs=8, pred=12, nodes=3, seed=0):
-    """Pedestrian graph (batch, xy, obs, nodes), shared adjacency (obs, nodes, nodes) and robot paths."""
+    """Pedestrian graph (batch, xy, obs, nodes), shared adjacency (obs, nodes, nodes), robot
+    paths, and the pedestrians' observed positions (batch, nodes, xy, obs), which add up the
+    graph's steps from random starting points, as the data loader yields them."""
     gen = torch.Generator().manual_seed(seed)
     v = torch.randn(batch, 2, obs, nodes, generator=gen)
     a = torch.eye(nodes).repeat(obs, 1, 1)
-    return v, a, robot_paths(batch, obs + pred, seed + 1)
+    starts = 3 * torch.randn(batch, nodes, 2, 1, generator=gen)
+    positions = starts + v.permute(0, 3, 1, 2).cumsum(dim=3)
+    return v, a, robot_paths(batch, obs + pred, seed + 1), positions
 
 
 def make_model(obs=8, pred=12, **kwargs):
@@ -71,11 +75,11 @@ def test_model_output_shape_for_a_batch_of_scenes():
 
 
 def test_model_keeps_scenes_apart():
-    v, a, robot = scene(batch=2)
+    v, a, robot, positions = scene(batch=2)
     net = make_model()
     with torch.no_grad():
-        together, _ = net(v, a, robot)
-        alone, _ = net(v[:1], a, robot[:1])
+        together, _ = net(v, a, robot, positions)
+        alone, _ = net(v[:1], a, robot[:1], positions[:1])
     assert torch.allclose(together[:1], alone, atol=1e-5)
 
 
@@ -87,19 +91,53 @@ def test_model_lengths_come_from_its_config(obs, pred):
 
 
 def test_model_rejects_a_robot_path_of_the_wrong_length():
-    v, a, robot = scene()
+    v, a, robot, positions = scene()
     with pytest.raises(ValueError, match="robot"):
-        make_model()(v, a, robot[:, :, :-1])
+        make_model()(v, a, robot[:, :, :-1], positions)
+
+
+def test_model_rejects_positions_that_do_not_match_the_graph():
+    v, a, robot, positions = scene()
+    with pytest.raises(ValueError, match="obs_traj"):
+        make_model()(v, a, robot, positions[:, :-1])  # one pedestrian short
+
+
+# Every person moved by the same constant: the shift that moved hotel's score
+# from 3.35 to 0.72 m ADE when the robot branch read world coordinates.
+SHIFT = torch.tensor([6.3, 9.8])[:, None]  # (xy, 1): broadcasts over the time steps
+
+
+def test_shifting_the_whole_scene_leaves_the_prediction_unchanged():
+    v, a, robot, positions = scene()
+    net = make_model()
+    with torch.no_grad():
+        here, _ = net(v, a, robot, positions)
+        shifted, _ = net(v, a, robot + SHIFT, positions + SHIFT)
+    assert torch.allclose(here, shifted, atol=1e-5)
+
+
+def test_the_prediction_depends_on_where_each_pedestrian_is():
+    # Same steps, new place: the first pedestrian is now somewhere else
+    # relative to the robot, and their prediction must change with it. A robot
+    # branch that gives everyone the same encoding cannot tell.
+    v, a, robot, positions = scene()
+    moved = positions.clone()
+    moved[:, 0] += torch.tensor([3.0, -2.0])[:, None]
+    net = make_model()
+    with torch.no_grad():
+        before, _ = net(v, a, robot, positions)
+        after, _ = net(v, a, robot, moved)
+    assert not torch.allclose(before[..., 0], after[..., 0])
 
 
 def test_prediction_depends_on_the_robot_plan():
-    v, a, robot = scene()
+    v, a, robot, positions = scene()
     replanned = robot.clone()
     replanned[:, :, 8:] += 2.0  # same past, different planned future
     net = make_model()
     with torch.no_grad():
-        planned, _ = net(v, a, robot)
-        after_replan, _ = net(v, a, replanned)
+        planned, _ = net(v, a, robot, positions)
+        after_replan, _ = net(v, a, replanned, positions)
     assert not torch.allclose(planned, after_replan)
 
 
@@ -110,9 +148,9 @@ def test_unknown_robot_rnn_is_rejected():
 
 @pytest.mark.parametrize("kind", M.ROBOT_RNNS)
 def test_every_parameter_is_trained(kind):
-    v, a, robot = scene()
+    v, a, robot, positions = scene()
     net = make_model(robot_rnn=kind).train()
-    out, _ = net(v, a, robot)
+    out, _ = net(v, a, robot, positions)
     target = torch.randn(12, 3, 2)
     bivariate_loss(out.permute(0, 2, 3, 1).squeeze(0), target).backward()
     untrained = [name for name, p in net.named_parameters() if p.grad is None]

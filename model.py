@@ -7,8 +7,9 @@
 # The full notices are in THIRD_PARTY_NOTICES.md.
 #
 # Added in this repository: RobotPathEncoder and the robot-path branch of
-# social_stgcnn (robot encodings stacked with the ST-GCNN output before the
-# TXP-CNN, and with the TXP-CNN output before the conv1/conv2 fusion).
+# social_stgcnn (the robot's path relative to each pedestrian, encoded and
+# stacked with the ST-GCNN output before the TXP-CNN, and with the TXP-CNN
+# output before the conv1/conv2 fusion).
 
 from contextlib import contextmanager
 
@@ -175,6 +176,30 @@ def onednn_disabled():
         torch.backends.mkldnn.enabled = enabled
 
 
+# What the robot branch reads. train.py records it in each checkpoint's
+# args.pkl: checkpoints from before read the robot's world coordinates with
+# weights of the same shapes, and test.py refuses them rather than misread them.
+ROBOT_INPUT = "pedestrian-relative"
+
+
+def robot_path_relative_to_pedestrians(robot_trajectory, obs_traj):
+    """The robot's path as each pedestrian sees it: relative to where they were last observed.
+
+    Subtracting a position from every robot position takes out the scene's
+    coordinate frame, so moving everyone by the same constant changes nothing.
+    Each pedestrian gets their own copy, so the encoding can tell how far away
+    the robot is and in which direction. The planned steps are relative to the
+    last observed position too, never to where the pedestrian will be.
+
+    Shape:
+        - robot_trajectory: (N, C, T_obs + T_pred)
+        - obs_traj: pedestrian positions in (N, V, C, T_obs) format, as the data loader yields them
+        - Output: (N, V, C, T_obs + T_pred)
+    """
+    last_seen = obs_traj[..., -1:]  # (N, V, C, 1)
+    return robot_trajectory.unsqueeze(1) - last_seen
+
+
 class RobotPathEncoder(nn.Module):
     """Encode the robot's path, observed and planned, one vector per time step.
 
@@ -205,16 +230,18 @@ class RobotPathEncoder(nn.Module):
 class social_stgcnn(nn.Module):
     """Social-STGCNN with a robot-path branch.
 
-    The ST-GCNN embeds the pedestrians' observed motion. The robot's path is
-    encoded per time step: the observed part is stacked with the pedestrian
-    embedding before the TXP-CNN, and the planned part is stacked with the
-    TXP-CNN output before two fusion convolutions. The same robot encoding is
-    given to every pedestrian in the scene.
+    The ST-GCNN embeds the pedestrians' observed motion. Each pedestrian gets
+    the robot's path relative to their last observed position, encoded per
+    time step: the observed part is stacked with that pedestrian's embedding
+    before the TXP-CNN, and the planned part is stacked with the TXP-CNN
+    output before two fusion convolutions. Only differences between positions
+    reach the network, so shifting the whole scene changes nothing.
 
     Shape:
-        - v: pedestrian graph in (N, C, T_obs, V) format
+        - v: pedestrian graph (steps between observed positions) in (N, C, T_obs, V) format
         - a: adjacency in (T_obs, V, V) format, shared by the batch
         - robot_trajectory: robot positions in (N, C, T_obs + T_pred) format
+        - obs_traj: pedestrian positions in (N, V, C, T_obs) format, in the same frame as the robot's
         - Output: bivariate Gaussian parameters in (N, output_feat, T_pred, V) format
     """
 
@@ -251,25 +278,34 @@ class social_stgcnn(nn.Module):
         self.conv2 = nn.Conv2d(pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
         self.prelu = nn.PReLU()
 
-    def _check_robot_path(self, v, robot_trajectory):
+    def _check_inputs(self, v, robot_trajectory, obs_traj):
         expected = (v.shape[0], self.input_feat, self.seq_len + self.pred_seq_len)
         if tuple(robot_trajectory.shape) != expected:
             raise ValueError(
                 f"robot_trajectory must have shape (batch, coords, obs + pred steps) = {expected}, "
                 f"got {tuple(robot_trajectory.shape)}")
+        expected = (v.shape[0], v.shape[3], self.input_feat, self.seq_len)
+        if tuple(obs_traj.shape) != expected:
+            raise ValueError(
+                f"obs_traj must have shape (batch, pedestrians, coords, obs steps) = {expected}, "
+                f"got {tuple(obs_traj.shape)}")
 
-    def forward(self, v, a, robot_trajectory):
-        self._check_robot_path(v, robot_trajectory)
-        robot_steps = self.robot_encoder(robot_trajectory)  # (N, T_obs + T_pred, F)
-        robot_past = robot_steps[:, :self.seq_len].permute(0, 2, 1)  # (N, F, T_obs)
-        robot_future = robot_steps[:, self.seq_len:]  # (N, T_pred, F)
+    def _encode_robot(self, robot_trajectory, obs_traj):
+        """Encode the robot's path once per pedestrian: (N, F, T_obs + T_pred, V)."""
+        paths = robot_path_relative_to_pedestrians(robot_trajectory, obs_traj)  # (N, V, C, T)
+        batch, num_peds = paths.shape[:2]
+        steps = self.robot_encoder(paths.flatten(0, 1))  # (N * V, T, F): one path per pedestrian
+        return steps.unflatten(0, (batch, num_peds)).permute(0, 3, 2, 1)
+
+    def forward(self, v, a, robot_trajectory, obs_traj):
+        self._check_inputs(v, robot_trajectory, obs_traj)
+        robot_steps = self._encode_robot(robot_trajectory, obs_traj)  # (N, F, T_obs + T_pred, V)
+        robot_past = robot_steps[:, :, :self.seq_len]  # (N, F, T_obs, V)
+        robot_future = robot_steps[:, :, self.seq_len:].permute(0, 2, 1, 3)  # (N, T_pred, F, V)
 
         for k in range(self.n_stgcnn):
             v, a = self.st_gcns[k](v, a)  # (N, F, T_obs, V)
 
-        # Every pedestrian gets the same robot encoding.
-        num_peds = v.shape[3]
-        robot_past = robot_past.unsqueeze(3).expand(-1, -1, -1, num_peds)
         x = torch.cat((v, robot_past), dim=2)  # (N, F, 2 * T_obs, V)
         x = x.permute(0, 2, 1, 3)  # (N, 2 * T_obs, F, V): time steps become channels
 
@@ -277,7 +313,6 @@ class social_stgcnn(nn.Module):
             x = self.prelus[k](self.tpcnns[k](x))
         x = self.tpcnn_output(x)  # (N, T_pred, F, V)
 
-        robot_future = robot_future.unsqueeze(3).expand(-1, -1, -1, num_peds)
         x = torch.cat((x, robot_future), dim=1)  # (N, 2 * T_pred, F, V)
         x = self.conv2(self.prelu(self.conv1(x)))  # (N, T_pred, F, V)
         return x.permute(0, 2, 1, 3), a  # (N, F, T_pred, V)
