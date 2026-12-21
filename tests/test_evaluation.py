@@ -224,6 +224,22 @@ def test_runs_are_averaged_over_seeds_and_compared_with_the_baseline():
     assert mean["ade_change"] == pytest.approx(0.75 / 0.8 - 1)
 
 
+def test_the_mean_says_which_splits_it_left_out(capsys):
+    # A split that not every model ran on drops out of every model's mean, so
+    # the means stay comparable; the table must say so, or a failed run would
+    # pass for a five-split mean.
+    rows = [result_row("eth", "baseline", 0, 1.0, 2.0), result_row("eth", "robot-gru", 0, 0.9, 1.9),
+            result_row("zara1", "baseline", 0, 0.5, 1.0)]
+    summary = evaluation.summarize(rows)
+    means = {entry["model"]: entry for entry in summary if entry["dataset"] == "mean"}
+    assert means["baseline"]["splits"] == means["robot-gru"]["splits"] == ["eth"]
+    assert means["baseline"]["ade"] == pytest.approx(1.0)
+    evaluation.print_summary(summary)
+    out = capsys.readouterr().out
+    assert "mean: over eth" in out
+    assert "left out of the mean: zara1" in out
+
+
 def test_models_that_scored_different_pedestrians_are_not_compared():
     rows = [result_row("eth", "baseline", 0, 1.0, 2.0, peds=10),
             result_row("eth", "robot-gru", 0, 0.9, 1.9, peds=12)]

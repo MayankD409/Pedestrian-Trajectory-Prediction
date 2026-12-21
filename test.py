@@ -217,7 +217,10 @@ def plot(model, dataset, opts, name, obs_len):
     path = os.path.join(opts.plot_dir, f'{name}_scene{index}.png')
     scene = [item.unsqueeze(0) for item in dataset[index]]
     shift = plot_scene(model, scene, obs_len, f'{name}: test scene {index}', path)
-    print(f'  saved {path}; the alternative plan moved the predicted end points by {shift:.2f} m on average')
+    if getattr(model, 'robot_branch', True):
+        print(f'  saved {path}; the alternative plan moved the predicted end points by {shift:.2f} m on average')
+    else:
+        print(f'  saved {path}; the baseline does not read the robot, so the alternative plan cannot move it')
 
 
 def summarize(rows):
@@ -308,8 +311,15 @@ def print_summary(summary):
             change = entry[f'{metric}_change']
             cells.append(f"{'' if change is None else format(change, '+.1%'):>10}")
         print((' '.join(cells) + (f"  ({entry['note']})" if entry['note'] else '')).rstrip())
-    print('Mean ± standard deviation over the runs (seeds) of each model on each split; mean: over the splits'
-          ' every model ran on, each counted once. Change: against the baseline, negative for lower error.')
+    print('Mean ± standard deviation over the runs (seeds) of each model on each split. Change: against the'
+          ' baseline on the same split, negative for lower error; on the mean rows, between the means.')
+    means = [entry for entry in summary if entry['dataset'] == 'mean']
+    if means:
+        covered = means[0]['splits']
+        print(f"mean: over {', '.join(covered)}, each split counted once")
+        left_out = sorted({entry['dataset'] for entry in summary} - set(covered) - {'mean'})
+        if left_out:
+            print(f"left out of the mean: {', '.join(left_out)} (not every model ran on it)")
 
 
 def main(argv=None):

@@ -86,9 +86,10 @@ def test_the_no_robot_baseline_trains_and_evaluates(tmp_path_factory):
     result = train(work, "--num_epochs", 1, "--no_robot", "--tag", "toy-baseline")
     assert result.returncode == 0, explain(result)
     assert "Skipping the TensorBoard model graph" not in result.stderr, explain(result)
-    result = run_script("test.py", "--samples", 2, cwd=work)
+    result = run_script("test.py", "--samples", 2, "--plot_dir", "plots", cwd=work)
     assert result.returncode == 0, explain(result)
     assert re.search(r"toy-baseline\s+toy\s+baseline\s", result.stdout), explain(result)
+    assert "does not read the robot" in result.stdout  # the alternative plan cannot move it
 
 
 @pytest.mark.parametrize("robot_rnn", ["lstm", "rnn"])
