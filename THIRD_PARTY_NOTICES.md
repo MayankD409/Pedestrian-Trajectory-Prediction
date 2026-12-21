@@ -109,8 +109,9 @@ SOFTWARE.
 ## ETH and UCY trajectory data
 
 The files in `datasets/` are the ETH (`eth`, `hotel`) and UCY (`univ`,
-`zara1`, `zara2`) pedestrian trajectories in the train/val/test splits released
-with Social GAN, byte-identical to the copies in the Social-STGCNN repository.
+`zara1`, `zara2`) pedestrian trajectories in the leave-one-out train/val/test
+splits that Social GAN and Social-STGCNN evaluate on, byte-identical to the
+copies in the Social-STGCNN repository.
 They are not covered by this repository's license: the terms of the original
 datasets apply. Work that uses them should cite:
 
