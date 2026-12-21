@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+# Adapted from Social-STGCNN (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/utils.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. read_file, poly_fit and the
+# windowing in TrajectoryDataset come from Social GAN (Gupta et al., CVPR 2018,
+# https://github.com/agrimgupta92/sgan), Copyright (c) 2018 Agrim Gupta,
+# Justin Johnson, MIT License. The full notices are in THIRD_PARTY_NOTICES.md.
+#
+# Experimental variant of utils.py that train.py and test.py do not use: every
+# person in a window takes a turn being left out of the pedestrian graph.
 
 import os
 import math

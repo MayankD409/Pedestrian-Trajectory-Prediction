@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+# Adapted from Social-STGCNN (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/utils.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. read_file, poly_fit and the
+# windowing in TrajectoryDataset come from Social GAN (Gupta et al., CVPR 2018,
+# https://github.com/agrimgupta92/sgan), Copyright (c) 2018 Agrim Gupta,
+# Justin Johnson, MIT License. The full notices are in THIRD_PARTY_NOTICES.md.
+#
+# Added in this repository: a robot stand-in. In every window, the person seen
+# in the most frames (lowest id on a tie) is left out of the pedestrian graph,
+# and their observed and future positions are returned as robot_traj.
 
 import os
 import math
@@ -41,7 +51,7 @@ def seq_to_graph(seq_,seq_rel,norm_lap_matr = True):
         step_ = seq_[:,:,s]
         step_rel = seq_rel[:,:,s]
         for h in range(len(step_)): 
-            V[s,h,:] = step_rel[h]
+            V[s,h,:] = step_rel[h].numpy()  # NumPy 2 deprecates writing a tensor into an array
             A[s,h,h] = 1
             for k in range(h+1,len(step_)):
                 l2_norm = anorm(step_rel[h],step_rel[k])

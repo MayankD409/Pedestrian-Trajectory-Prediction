@@ -1,329 +1,243 @@
 #!/usr/bin/env python3
+# The evaluation protocol (sample futures from the predicted bivariate
+# Gaussians and keep each pedestrian's best for ADE/FDE) follows Social-STGCNN's
+# test.py (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/test.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. The full notice is in
+# THIRD_PARTY_NOTICES.md.
 
-import os
-import math
-import sys
-import torch
-import numpy as np
-from torch.utils.data import Dataset
-from torch.utils.data import DataLoader
-import pickle
+"""Evaluate the checkpoints train.py wrote on their dataset's test split.
+
+For each checkpoint directory (args.pkl and val_best.pth) this prints:
+  ADE, FDE    best of --samples sampled futures per pedestrian, in metres,
+              the way Social-STGCNN evaluates
+  collisions  share of sampled futures that put a pedestrian within
+              --collision_dist of the robot at the same step, and the same
+              share for the ground truth
+  ms/scene    median time of one forward pass (one scene) on this machine
+With --plot_dir it also saves one test scene per checkpoint: what the model
+predicts for the robot's real plan, and for a plan that heads straight for
+the first pedestrian's final position.
+
+Run it from the repository root, where datasets/ and checkpoint/ live.
+"""
+
 import argparse
 import glob
-import torch.distributions.multivariate_normal as torchdist
-from utils import * 
-from metrics import * 
-from model import social_stgcnn
-import copy
+import os
+import pickle
+import statistics
+import sys
 import time
+
 import matplotlib
-matplotlib.use('Agg')  # Use the Agg backend
+matplotlib.use('Agg')  # write image files, no display needed
 import matplotlib.pyplot as plt
-
+from matplotlib.lines import Line2D
 import numpy as np
-import random
+import torch
+import torch.distributions.multivariate_normal as torchdist
+from torch.utils.data import DataLoader
 
-def generate_random_trajectory(start_point, end_point, length=12):
-    """
-    Generates a random trajectory from start_point to end_point of specified length.
-    
-    Parameters:
-    - start_point: Starting point (x, y) as a torch tensor.
-    - end_point: Ending point (x, y) as a torch tensor.
-    - length: Number of time steps for the trajectory
-    
-    Returns:
-    - random_trajectory: Generated random trajectory as a torch tensor of shape (2, length)
-    """
-    random_trajectory = torch.zeros((2, length))
-    random_trajectory[:, 0] = start_point
-    random_trajectory[:, -1] = end_point
-
-    for t in range(1, length - 1):
-        alpha = t / (length - 1)
-        random_trajectory[:, t] = (1 - alpha) * start_point + alpha * end_point + torch.randn(2) * 0.1  # Add noise
-    
-    return random_trajectory
-
-def plot_pedestrian_trajectories(V_y_rel_to_abs, V_pred_rel_to_abs, robot_traj, type, test_no):
-    plt.figure(figsize=(10, 8))
-    print("robot_traj shape:", robot_traj.shape)
-    # Plot robot trajectory
-    robot_traj = np.array(robot_traj)  # Convert to numpy array if not already
-    plt.plot(robot_traj[0][0][8:20], robot_traj[0][1][8:20], color='blue', linestyle='-', label='Robot Trajectory')
-    
-    # Mark start and end points for robot trajectory with smaller markers
-    plt.scatter(robot_traj[0][0][8], robot_traj[0][1][8], color='green', marker='s', label='Robot Start', s=50)
-    plt.scatter(robot_traj[0][0][19], robot_traj[0][1][19], color='red', marker='s', label='Robot End', s=50)
-
-    # Define a list of colors for different pedestrians
-    colors = ['black', 'red', 'green', 'magenta', 'cyan', 'yellow', 'purple', 'orange', 'brown', 'pink']
-    
-    # Plot pedestrian trajectories
-    for ped in range(V_pred_rel_to_abs.shape[1]):
-        x_traj = V_pred_rel_to_abs[:, ped, 0]  # X locations of pedestrian 'ped'
-        y_traj = V_pred_rel_to_abs[:, ped, 1]  # Y locations of pedestrian 'ped'
-        plt.plot(x_traj, y_traj, color=colors[ped % len(colors)], linestyle='--', label=f'Pedestrian {ped + 1} Trajectory')
-        
-        # Mark start and end points for pedestrian trajectories with different colors
-        plt.scatter(x_traj[0], y_traj[0], color='yellow', marker='^', label=f'Pedestrian {ped + 1} Start', s=50)
-        plt.scatter(x_traj[-1], y_traj[-1], color='grey', marker='^', label=f'Pedestrian {ped + 1} End', s=50)
-
-    plt.xlabel('X Coordinate')
-    plt.ylabel('Y Coordinate')
-    plt.title('Pedestrian and Robot Trajectories')
-    plt.legend()
-    plt.grid(True)
-    
-    # Set the same scale for all graphs starting from (0,0)
-    plt.xlim(left=0)
-    plt.ylim(bottom=0)
-    
-    plt.savefig(f'1lyr_imgs/{type}_{test_no}.png', format='png')
-    plt.close()
-
-    return robot_traj[:][:][:9]
-
-def check_collision(robot_traj, V_pred_rel_to_abs):
-    # Only check the last 12 timesteps of the robot trajectory and pedestrian predictions
-    for t in range(8, 20):
-        robot_position = robot_traj[:, :, t]
-        ped_t = t - 8  # Adjust the timestep for the pedestrian predictions
-        for ped in range(V_pred_rel_to_abs.shape[1]):
-            ped_position = V_pred_rel_to_abs[ped_t, ped, :]
-            if np.array_equal(robot_position, ped_position):
-                print(f'Collision detected at timestep {t} between robot and pedestrian {ped + 1}')
-                return True
-    return False
+from collision import DEFAULT_COLLISION_DIST, check_collision
+from metrics import ade, fde, nodes_rel_to_nodes_abs, seq_to_nodes
+from model import social_stgcnn
+from utils import TrajectoryDataset
 
 
-def test(KSTEPS=20, constant_robot_traj = None, type = None, test_no = None):
-    global loader_test,model
-    model.eval()
-    ade_bigls = []
-    fde_bigls = []
-    raw_data_dict = {}
-    step =0
-    total_time = 0
-    
-    for batch in loader_test: 
-        step+=1
-        start_time = time.time()
-        #Get data
-        # batch = [tensor.cuda() for tensor in batch]
-        obs_traj, pred_traj_gt, obs_traj_rel, pred_traj_gt_rel, non_linear_ped,\
-         loss_mask,V_obs,A_obs,V_tr,A_tr, robot_traj = batch
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Evaluate the checkpoints train.py wrote.')
+    parser.add_argument('--checkpoints', default='checkpoint/*',
+                        help='glob of checkpoint directories (default: %(default)s)')
+    parser.add_argument('--samples', type=int, default=20,
+                        help='futures sampled per scene; ADE and FDE keep the best (default: %(default)s)')
+    parser.add_argument('--collision_dist', type=float, default=DEFAULT_COLLISION_DIST,
+                        help='robot-pedestrian distance in metres that counts as a collision (default: %(default)s)')
+    parser.add_argument('--plot_dir', help='save a plot of one test scene per checkpoint here')
+    parser.add_argument('--plot_scene', type=int,
+                        help='index of the test scene to plot with --plot_dir (default: 0)')
+    parser.add_argument('--seed', type=int, default=0, help='seed for the sampled futures (default: %(default)s)')
+    opts = parser.parse_args(argv)
+    if opts.samples < 1:
+        parser.error('--samples must be at least 1')
+    if opts.plot_scene is not None and not opts.plot_dir:
+        parser.error('--plot_scene needs --plot_dir')
+    return opts
 
 
-        num_of_objs = obs_traj_rel.shape[1]
-
-        if constant_robot_traj is not None:
-            robot_traj = constant_robot_traj
-                
-        # if step == 9:
-        #     print("Robot_traj:", robot_traj)
-        
-        V_obs_tmp =V_obs.permute(0,3,1,2)
-
-        V_pred,_ = model(V_obs_tmp,A_obs.squeeze(), robot_traj)
-        end_time = time.time()
-        V_pred = V_pred.permute(0,2,3,1)
-
-        
-
-        V_tr = V_tr.squeeze()
-        A_tr = A_tr.squeeze()
-        V_pred = V_pred.squeeze()
-        num_of_objs = obs_traj_rel.shape[1]
-        V_pred,V_tr =  V_pred[:,:num_of_objs,:],V_tr[:,:num_of_objs,:]
-
-        sx = torch.exp(V_pred[:,:,2]) #sx, V_pred[seq,node,feat]
-        sy = torch.exp(V_pred[:,:,3]) #sy
-        corr = torch.tanh(V_pred[:,:,4]) #corr
-        
-        cov = torch.zeros(V_pred.shape[0],V_pred.shape[1],2,2)#.cuda()
-        cov[:,:,0,0]= sx*sx
-        cov[:,:,0,1]= corr*sx*sy
-        cov[:,:,1,0]= corr*sx*sy
-        cov[:,:,1,1]= sy*sy
-        mean = V_pred[:,:,0:2]
-        
-        mvnormal = torchdist.MultivariateNormal(mean,cov)
+def find_checkpoints(pattern):
+    """Directories matching `pattern` that hold what train.py writes."""
+    return sorted(path for path in glob.glob(pattern)
+                  if os.path.isfile(os.path.join(path, 'args.pkl'))
+                  and os.path.isfile(os.path.join(path, 'val_best.pth')))
 
 
-        ### Rel to abs 
-        ##obs_traj.shape = torch.Size([1, 6, 2, 8]) Batch, Ped ID, x|y, Seq Len 
-        
-        #Now sample 20 samples
-        ade_ls = {}
-        fde_ls = {}
-        V_x = seq_to_nodes(obs_traj.data.cpu().numpy().copy())
-        V_x_rel_to_abs = nodes_rel_to_nodes_abs(V_obs.data.cpu().numpy().squeeze().copy(),
-                                                 V_x[0,:,:].copy())
-
-        V_y = seq_to_nodes(pred_traj_gt.data.cpu().numpy().copy())
-        V_y_rel_to_abs = nodes_rel_to_nodes_abs(V_tr.data.cpu().numpy().squeeze().copy(),
-                                                 V_x[-1,:,:].copy())
-        
-        raw_data_dict[step] = {}
-        raw_data_dict[step]['obs'] = copy.deepcopy(V_x_rel_to_abs)
-        raw_data_dict[step]['trgt'] = copy.deepcopy(V_y_rel_to_abs)
-        raw_data_dict[step]['pred'] = []
-
-        for n in range(num_of_objs):
-            ade_ls[n]=[]
-            fde_ls[n]=[]
-
-        for k in range(KSTEPS):
-
-            V_pred = mvnormal.sample()
+def load_checkpoint(path):
+    """Rebuild the model a checkpoint was trained with: (training args, model)."""
+    # args.pkl is the argparse namespace train.py pickles. Unpickling can run
+    # code, so only evaluate checkpoints you made or trust.
+    with open(os.path.join(path, 'args.pkl'), 'rb') as f:
+        args = pickle.load(f)
+    model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
+                          input_feat=args.input_size, output_feat=args.output_size,
+                          seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
+                          kernel_size=args.kernel_size, robot_rnn=getattr(args, 'robot_rnn', 'gru'))
+    weights = torch.load(os.path.join(path, 'val_best.pth'), map_location='cpu', weights_only=True)
+    try:
+        model.load_state_dict(weights)
+    except RuntimeError as err:
+        raise SystemExit(f'{path}: the saved weights do not fit the current model '
+                         f'(saved before the robot-branch fix?). Retrain it with train.py.\n{err}')
+    return args, model.eval()
 
 
-
-            #V_pred = seq_to_nodes(pred_traj_gt.data.numpy().copy())
-            V_pred_rel_to_abs = nodes_rel_to_nodes_abs(V_pred.data.cpu().numpy().squeeze().copy(),
-                                                     V_x[-1,:,:].copy())
-            raw_data_dict[step]['pred'].append(copy.deepcopy(V_pred_rel_to_abs))
-           # print(V_pred_rel_to_abs.shape) #(12, 3, 2) = seq, ped, location
-            for n in range(num_of_objs):
-                pred = [] 
-                target = []
-                obsrvs = [] 
-                number_of = []
-                pred.append(V_pred_rel_to_abs[:,n:n+1,:])
-                target.append(V_y_rel_to_abs[:,n:n+1,:])
-                obsrvs.append(V_x_rel_to_abs[:,n:n+1,:])
-                number_of.append(1)
-
-                ade_ls[n].append(ade(pred,target,number_of))
-                fde_ls[n].append(fde(pred,target,number_of))
-
-            # Check for collisions
-            if check_collision(robot_traj, V_pred_rel_to_abs):
-                print(f"Collision detected in batch {step} at sample {k}")
-            
-        # Concatenate the observed and predicted trajectory of pedestrian 4 at step 9
-        if step == 12:
-            observed_traj = torch.tensor(V_x_rel_to_abs[:, 1, :]).T
-            predicted_traj = torch.tensor(V_pred_rel_to_abs[:, 1, :]).T
-            pedestrian_4_traj = torch.cat((observed_traj, predicted_traj), dim=1).unsqueeze(0)
-            print("pedestrian_4_traj:", pedestrian_4_traj)
-            rt = plot_pedestrian_trajectories(V_y_rel_to_abs, V_pred_rel_to_abs, robot_traj, type, test_no)
-
-        
-        for n in range(num_of_objs):
-            ade_bigls.append(min(ade_ls[n]))
-            fde_bigls.append(min(fde_ls[n]))
-
-          # Record end time for batch processing
-        batch_time = end_time - start_time
-        total_time += batch_time
-
-    ade_ = sum(ade_bigls)/len(ade_bigls)
-    fde_ = sum(fde_bigls)/len(fde_bigls)
-    avg_inference_time = total_time / len(loader_test)
-
-    return ade_,fde_,raw_data_dict, avg_inference_time, pedestrian_4_traj, rt
+def load_test_split(args):
+    test_dir = os.path.join('datasets', args.dataset, 'test')
+    if not os.path.isdir(test_dir):
+        raise SystemExit(f'Test split not found: {test_dir}. Run test.py from the repository root.')
+    return TrajectoryDataset(test_dir, obs_len=args.obs_seq_len, pred_len=args.pred_seq_len,
+                             skip=1, norm_lap_matr=True)
 
 
-paths = ['./checkpoint/1lyr*']
-KSTEPS=20
-
-print("*"*50)
-print('Number of samples:',KSTEPS)
-print("*"*50)
-
-
-
-
-for feta in range(len(paths)):
-    ade_ls = [] 
-    fde_ls = [] 
-    inference_times = []
-    path = paths[feta]
-    exps = glob.glob(path)
-    print('Model being tested are:',exps)
-
-    for exp_path in exps:
-        print("*"*50)
-        print("Evaluating model:",exp_path)
-
-        model_path = exp_path+'/val_best.pth'
-        args_path = exp_path+'/args.pkl'
-        with open(args_path,'rb') as f: 
-            args = pickle.load(f)
-
-        stats= exp_path+'/constant_metrics.pkl'
-        with open(stats,'rb') as f: 
-            cm = pickle.load(f)
-        print("Stats:",cm)
+def predict(model, V_obs, A_obs, robot_traj):
+    """One forward pass on one scene: ((pred steps, peds, 5) Gaussian parameters, seconds)."""
+    start = time.perf_counter()
+    with torch.no_grad():
+        V_pred, _ = model(V_obs.permute(0, 3, 1, 2), A_obs.squeeze(0), robot_traj)
+    seconds = time.perf_counter() - start
+    return V_pred.permute(0, 2, 3, 1).squeeze(0), seconds
 
 
-
-        #Data prep     
-        obs_seq_len = args.obs_seq_len
-        pred_seq_len = args.pred_seq_len
-        data_set = './datasets/'+args.dataset+'/'
-
-        dset_test = TrajectoryDataset(
-                data_set+'test/',
-                obs_len=obs_seq_len,
-                pred_len=pred_seq_len,
-                skip=1,norm_lap_matr=True)
-
-        loader_test = DataLoader(
-                dset_test,
-                batch_size=1,#This is irrelative to the args batch size parameter
-                shuffle =False,
-                num_workers=1)
+def gaussian(V_pred):
+    """Bivariate Gaussian over each pedestrian's next displacement, per step."""
+    sx = torch.exp(V_pred[:, :, 2])
+    sy = torch.exp(V_pred[:, :, 3])
+    corr = torch.tanh(V_pred[:, :, 4])
+    cov = torch.zeros(V_pred.shape[0], V_pred.shape[1], 2, 2)
+    cov[:, :, 0, 0] = sx * sx
+    cov[:, :, 0, 1] = corr * sx * sy
+    cov[:, :, 1, 0] = corr * sx * sy
+    cov[:, :, 1, 1] = sy * sy
+    return torchdist.MultivariateNormal(V_pred[:, :, 0:2], cov)
 
 
-
-        #Defining the model 
-        model = social_stgcnn(n_stgcnn =args.n_stgcnn,n_txpcnn=args.n_txpcnn,
-        output_feat=args.output_size,seq_len=args.obs_seq_len,
-        kernel_size=args.kernel_size,pred_seq_len=args.pred_seq_len)#.cuda()
-        model.load_state_dict(torch.load(model_path))
-
-
-        ade_ =999999
-        fde_ =999999
-        print("Testing ....")
-        ad,fd,raw_data_dic_, avg_inf_time, pedestrian_4_traj, rt= test(constant_robot_traj = None, type = args.tag, test_no = "a")
-        ade_= min(ade_,ad)
-        fde_ =min(fde_,fd)
-        ade_ls.append(ade_)
-        fde_ls.append(fde_)
-        inference_times.append(avg_inf_time)
-        print("ADE:",ade_," FDE:",fde_, "Average Inference Time per Batch:", avg_inf_time)
-
-        # Extract the first 8 timesteps of the robot trajectory and the end point of the second pedestrian
-        robot_traj_start = torch.from_numpy(rt[:, :, :8])  # First 8 timesteps of the robot trajectory
-        robot_start_point = robot_traj_start[:, :, -1]  # 8th timestamp as the start point for prediction horizon
-        pedestrian_end_point = pedestrian_4_traj[:, :, -1]  # End point of the second pedestrian
-        print("rsp:", robot_start_point.shape)
-        print("pep:", pedestrian_end_point.shape)
-
-        # Generate a random trajectory for the robot
-        random_traj = generate_random_trajectory(start_point=robot_start_point, end_point=pedestrian_end_point)
-        random_robot_traj = torch.cat((robot_traj_start.squeeze(), random_traj), dim=1).unsqueeze(0)
-        print("rr:", random_robot_traj.shape)
-
-        print("Testing with Pedestrian 2's Observed and Predicted Trajectory as Robot Trajectory...")
-        ad,fd,raw_data_dic_, avg_inf_time, pedestrian_4, rp= test(constant_robot_traj = random_robot_traj, type = args.tag, test_no = "b")
-        ade_= min(ade_,ad)
-        fde_ =min(fde_,fd)
-        ade_ls.append(ade_)
-        fde_ls.append(fde_)
-        inference_times.append(avg_inf_time)
-        print("ADE:",ade_," FDE:",fde_, "Average Inference Time per Batch:", avg_inf_time)
+def evaluate(model, dataset, obs_len, samples, collision_dist):
+    best_ade, best_fde, seconds = [], [], []
+    sample_collisions = truth_collisions = 0
+    for batch in DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0):
+        obs_traj, _, _, _, _, _, V_obs, A_obs, V_tr, _, robot_traj = batch
+        V_pred, took = predict(model, V_obs, A_obs, robot_traj)
+        seconds.append(took)
+        last_obs = seq_to_nodes(obs_traj.numpy())[-1]  # (peds, 2), metres
+        truth = nodes_rel_to_nodes_abs(V_tr.squeeze(0).numpy(), last_obs)  # (pred steps, peds, 2)
+        robot_future = robot_traj[0, :, obs_len:].T.numpy()  # (pred steps, 2)
+        truth_collisions += check_collision(robot_future, truth, collision_dist)
+        futures = [nodes_rel_to_nodes_abs(sample.numpy(), last_obs)
+                   for sample in gaussian(V_pred).sample((samples,))]
+        sample_collisions += sum(check_collision(robot_future, f, collision_dist) for f in futures)
+        for ped in range(truth.shape[1]):
+            target = [truth[:, ped:ped + 1]]
+            best_ade.append(min(ade([f[:, ped:ped + 1]], target, [1]) for f in futures))
+            best_fde.append(min(fde([f[:, ped:ped + 1]], target, [1]) for f in futures))
+    return {'scenes': len(dataset), 'peds': len(best_ade),
+            'ade': float(np.mean(best_ade)), 'fde': float(np.mean(best_fde)),
+            'sample_collisions': sample_collisions / (len(dataset) * samples),
+            'truth_collisions': truth_collisions / len(dataset),
+            'ms': 1000 * statistics.median(seconds)}
 
 
+def straight_plan(robot_traj, obs_len, goal):
+    """The robot's observed steps, then a straight line from its last observed position to `goal`."""
+    plan = robot_traj.clone()
+    start = robot_traj[0, :, obs_len - 1:obs_len]  # (2, 1)
+    steps = robot_traj.shape[2] - obs_len
+    fractions = torch.arange(1, steps + 1, dtype=plan.dtype) / steps
+    plan[0, :, obs_len:] = start + (torch.as_tensor(goal, dtype=plan.dtype)[:, None] - start) * fractions
+    return plan
 
 
+def plot_scene(model, scene, obs_len, title, path):
+    """Plot one scene; return how far the alternative plan moved the predicted end points, in metres."""
+    obs_traj, _, _, _, _, _, V_obs, A_obs, V_tr, _, robot_traj = scene
+    observed = seq_to_nodes(obs_traj.numpy())  # (obs steps, peds, 2)
+    truth = nodes_rel_to_nodes_abs(V_tr.squeeze(0).numpy(), observed[-1])
+    plans = {'real plan': robot_traj, 'alternative plan': straight_plan(robot_traj, obs_len, truth[-1, 0])}
+    means = {name: nodes_rel_to_nodes_abs(predict(model, V_obs, A_obs, plan)[0][:, :, 0:2].numpy(), observed[-1])
+             for name, plan in plans.items()}
 
-    print("*"*50)
+    fig, ax = plt.subplots(figsize=(8, 7))
+    for (name, plan), color in zip(plans.items(), ('tab:blue', 'tab:gray')):
+        xy = plan[0].numpy()
+        ax.plot(xy[0, :obs_len], xy[1, :obs_len], color='tab:blue', lw=2.5)
+        ax.plot(xy[0, obs_len - 1:], xy[1, obs_len - 1:], color=color, lw=2.5, ls='--', label=f'robot, {name}')
+    for ped in range(observed.shape[1]):
+        color = f'C{ped % 8 + 1}'
+        ax.plot(observed[:, ped, 0], observed[:, ped, 1], color=color, lw=1.5)
+        ax.plot(truth[:, ped, 0], truth[:, ped, 1], color=color, lw=1.5, ls=':')
+        ax.plot(means['real plan'][:, ped, 0], means['real plan'][:, ped, 1], color=color, lw=1.5, ls='--')
+        ax.plot(means['alternative plan'][:, ped, 0], means['alternative plan'][:, ped, 1],
+                color=color, lw=1.0, ls='-.', alpha=0.7)
+    styles = [Line2D([], [], color='k', ls=ls, label=label) for ls, label in
+              (('-', 'pedestrians, observed'), (':', 'ground truth'),
+               ('--', 'predicted (mean), real plan'), ('-.', 'predicted (mean), alternative plan'))]
+    ax.legend(handles=ax.get_legend_handles_labels()[0] + styles, loc='best', fontsize=8)
+    ax.set(title=title, xlabel='x (m)', ylabel='y (m)', aspect='equal')
+    ax.grid(True, alpha=0.3)
+    fig.savefig(path, dpi=120, bbox_inches='tight')
+    plt.close(fig)
+    shift = means['alternative plan'][-1] - means['real plan'][-1]
+    return float(np.linalg.norm(shift, axis=1).mean())
 
-    print("Avg ADE:",sum(ade_ls)/5)
-    print("Avg FDE:",sum(fde_ls)/5)
-    print("Avg Inference Time across Models:", sum(inference_times) / len(exps))
+
+def plot(model, dataset, opts, name, obs_len):
+    index = 0 if opts.plot_scene is None else opts.plot_scene
+    if not 0 <= index < len(dataset):
+        raise SystemExit(f'--plot_scene {index} is out of range: the test split has {len(dataset)} scenes')
+    os.makedirs(opts.plot_dir, exist_ok=True)
+    path = os.path.join(opts.plot_dir, f'{name}_scene{index}.png')
+    scene = [item.unsqueeze(0) for item in dataset[index]]
+    shift = plot_scene(model, scene, obs_len, f'{name}: test scene {index}', path)
+    print(f'  saved {path}; the alternative plan moved the predicted end points by {shift:.2f} m on average')
+
+
+def print_table(rows):
+    header = f"{'checkpoint':<28} {'dataset':<8} {'scenes':>6} {'peds':>6} {'ADE':>6} {'FDE':>6}" \
+             f" {'collisions pred/truth':>22} {'ms/scene':>9}"
+    print('\n' + header)
+    for name, dataset, r in rows:
+        collisions = f"{r['sample_collisions']:.1%} / {r['truth_collisions']:.1%}"
+        print(f"{name:<28} {dataset:<8} {r['scenes']:>6} {r['peds']:>6} {r['ade']:>6.3f} {r['fde']:>6.3f}"
+              f" {collisions:>22} {r['ms']:>9.2f}")
+    if len(rows) > 1:
+        print(f"{'mean':<28} {'':<8} {'':>6} {'':>6} {np.mean([r['ade'] for *_, r in rows]):>6.3f}"
+              f" {np.mean([r['fde'] for *_, r in rows]):>6.3f}")
+    print('ADE/FDE in metres, best of the sampled futures. Collisions: share of sampled futures (pred) and of'
+          ' ground-truth futures (truth) with a pedestrian within the collision distance of the robot.')
+
+
+def main(argv=None):
+    opts = parse_args(argv)
+    paths = find_checkpoints(opts.checkpoints)
+    if not paths:
+        print(f'No checkpoints match {opts.checkpoints!r}: each directory needs the args.pkl and '
+              'val_best.pth that train.py writes. Train a model first, from the repository root.',
+              file=sys.stderr)
+        return 1
+    rows = []
+    for path in paths:
+        name = os.path.basename(os.path.normpath(path))
+        args, model = load_checkpoint(path)
+        print(f'Evaluating {name} on datasets/{args.dataset}/test '
+              f'({args.obs_seq_len} observed, {args.pred_seq_len} predicted steps)')
+        dataset = load_test_split(args)
+        torch.manual_seed(opts.seed)
+        rows.append((name, args.dataset, evaluate(model, dataset, args.obs_seq_len,
+                                                  opts.samples, opts.collision_dist)))
+        if opts.plot_dir:
+            plot(model, dataset, opts, name, args.obs_seq_len)
+    print_table(rows)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

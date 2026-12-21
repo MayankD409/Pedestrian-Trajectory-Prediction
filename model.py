@@ -1,18 +1,19 @@
-import os
-import math
-import sys
+# Adapted from Social-STGCNN (Mohamed et al., CVPR 2020):
+# https://github.com/abduallahmohamed/Social-STGCNN/blob/master/model.py
+# Copyright (c) 2020 Abduallah Mohamed, MIT License. ConvTemporalGraphical and
+# st_gcn are Social-STGCNN's adaptations of ST-GCN (Yan et al., AAAI 2018,
+# https://github.com/yysijie/st-gcn), "Copyright (c) 2018, Multimedia
+# Laboratary, The Chinese University of Hong Kong", BSD 2-Clause License.
+# The full notices are in THIRD_PARTY_NOTICES.md.
+#
+# Added in this repository: RobotPathEncoder and the robot-path branch of
+# social_stgcnn (robot encodings stacked with the ST-GCNN output before the
+# TXP-CNN, and with the TXP-CNN output before the conv1/conv2 fusion).
+
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
-import numpy as np
-import torch.nn.functional as Func
-from torch.nn import init
-from torch.nn.parameter import Parameter
-from torch.nn.modules.module import Module
-
-import torch.optim as optim
-
-
 
 
 class ConvTemporalGraphical(nn.Module):
@@ -154,101 +155,87 @@ class st_gcn(nn.Module):
 
         return x, A
 
-class bi_lstm(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size):
-        super(bi_lstm, self).__init__()
-        self.hidden_size = hidden_size
-        
-        # Bi-LSTM layer
-        self.bilstm = nn.LSTM(input_size, hidden_size, bidirectional=True)
-        
-        # Output fully connected layer for final concatenation
-        self.fc = nn.Linear(hidden_size * 2, output_size)  # *2 for bidirectional
-        
-    def forward(self, input_robot):
-        # input_robot shape: (batch_size, total_seq_len, input_size)
-        input_robot = input_robot.permute(0, 2, 1)
-        # Forward pass through Bi-LSTM
-        lstm_o, (h_n, _) = self.bilstm(input_robot)
+# Bidirectional RNNs the robot-path encoder can use, and the hidden size each
+# one used before this file was cleaned up.
+ROBOT_RNNS = {"gru": nn.GRU, "lstm": nn.LSTM, "rnn": nn.RNN}
+DEFAULT_ROBOT_HIDDEN = {"gru": 16, "lstm": 32, "rnn": 32}
 
-        # Extract final hidden states and concatenate for both directions
-        h_n = torch.cat((h_n[-2,:,:], h_n[-1,:,:]), dim=1)  # Concatenate hidden states from both directions
-        h_n = h_n.unsqueeze(0)
-        # Fully connected layer for final output
-        output = self.fc(h_n)  # Apply fully connected layer
-        
-        return output
 
-class biGRU(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size):
-        super(biGRU, self).__init__()
-        self.hidden_size = hidden_size
-        
-        # Bi-GRU layer
-        self.bigru = nn.GRU(input_size, hidden_size, bidirectional=True)
-        
-        # Output fully connected layer for final concatenation
-        self.fc = nn.Linear(hidden_size * 2, output_size)  # *2 for bidirectional
-        
-    def forward(self, input_robot):
-        # input_robot shape: (batch_size, total_seq_len, input_size)
-        input_robot = input_robot.permute(0, 2, 1)
-        # if input_robot.shape != torch.Size([1, 20, 2]):
-        #     print("Input shape is:", input_robot.shape)
-        #     print("Input is:", input_robot.shape)
-        gru_o, h_n = self.bigru(input_robot)
+@contextmanager
+def onednn_disabled():
+    """Run without oneDNN. Its CPU LSTM kernel fails ("could not create a
+    primitive") on a batch of one in no-grad mode on some builds (seen with
+    torch 2.16 on Apple silicon). Evaluation runs one scene at a time, and
+    tracing replays the model in no-grad mode."""
+    enabled = torch.backends.mkldnn.enabled
+    torch.backends.mkldnn.enabled = False
+    try:
+        yield
+    finally:
+        torch.backends.mkldnn.enabled = enabled
 
-        # Extract final hidden states and concatenate for both directions
-        h_n = torch.cat((h_n[-2,:,:], h_n[-1,:,:]), dim=1)  # Concatenate hidden states from both directions
-        h_n = h_n.unsqueeze(0)
 
-        # Fully connected layer for final output
-        output = self.fc(h_n)  # Apply fully connected layer
-        
-        return output
+class RobotPathEncoder(nn.Module):
+    """Encode the robot's path, observed and planned, one vector per time step.
 
-class biRNN(nn.Module):
-    def __init__(self, input_size, hidden_size, output_size):
-        super(biRNN, self).__init__()
-        self.hidden_size = hidden_size
-        
-        # Bi-directional RNN layer
-        self.birnn = nn.RNN(input_size, hidden_size, bidirectional=True)
-        
-        # Output fully connected layer
-        self.fc = nn.Linear(hidden_size * 2, output_size)  # *2 for bidirectional
-        
-    def forward(self, input_robot):
-        # input_robot shape: (batch_size, total_seq_len, input_size)
-        input_robot = input_robot.permute(0, 2, 1)
-        rnn_out, h_n = self.birnn(input_robot)
+    A bidirectional RNN runs along the time axis, so each step's encoding
+    carries where the robot came from (forward direction) and where it plans
+    to go (backward direction).
 
-        # Extract hidden states from both directions
-        h_n = torch.cat((h_n[-2, :, :], h_n[-1, :, :]), dim=1)
+    Shape:
+        - Input: robot path in (N, C, T) format, as the data loader yields it
+        - Output: per-step encodings in (N, T, output_size) format
+    """
 
-        # Fully connected layer
-        output = self.fc(h_n)
-        return output
+    def __init__(self, rnn_type="gru", input_size=2, hidden_size=None, output_size=5):
+        super().__init__()
+        if rnn_type not in ROBOT_RNNS:
+            raise ValueError(f"rnn_type must be one of {sorted(ROBOT_RNNS)}, got {rnn_type!r}")
+        hidden_size = hidden_size or DEFAULT_ROBOT_HIDDEN[rnn_type]
+        self.rnn = ROBOT_RNNS[rnn_type](input_size, hidden_size, batch_first=True, bidirectional=True)
+        self.fc = nn.Linear(2 * hidden_size, output_size)
 
-    
+    def forward(self, robot_path):
+        steps = robot_path.permute(0, 2, 1)  # (N, T, C): batch first, as the RNN is built
+        with onednn_disabled():
+            outputs, _ = self.rnn(steps)  # (N, T, 2 * hidden): both directions at every step
+        return self.fc(outputs)
+
+
 class social_stgcnn(nn.Module):
+    """Social-STGCNN with a robot-path branch.
+
+    The ST-GCNN embeds the pedestrians' observed motion. The robot's path is
+    encoded per time step: the observed part is stacked with the pedestrian
+    embedding before the TXP-CNN, and the planned part is stacked with the
+    TXP-CNN output before two fusion convolutions. The same robot encoding is
+    given to every pedestrian in the scene.
+
+    Shape:
+        - v: pedestrian graph in (N, C, T_obs, V) format
+        - a: adjacency in (T_obs, V, V) format, shared by the batch
+        - robot_trajectory: robot positions in (N, C, T_obs + T_pred) format
+        - Output: bivariate Gaussian parameters in (N, output_feat, T_pred, V) format
+    """
+
     def __init__(self, n_stgcnn, n_txpcnn, input_feat=2, output_feat=5,
-                 seq_len=8, pred_seq_len=12, kernel_size=3):
+                 seq_len=8, pred_seq_len=12, kernel_size=3,
+                 robot_rnn="gru", robot_hidden=None):
         super(social_stgcnn, self).__init__()
         self.n_stgcnn = n_stgcnn
         self.n_txpcnn = n_txpcnn
+        self.input_feat = input_feat
         self.seq_len = seq_len
         self.pred_seq_len = pred_seq_len
-        self.bilstm = bi_lstm(input_feat, hidden_size=32, output_size=output_feat)
-        self.bigru = biGRU(input_feat, hidden_size=16, output_size=output_feat)
-        self.birnn = biRNN(input_feat, hidden_size=32, output_size=output_feat)
+        self.robot_encoder = RobotPathEncoder(robot_rnn, input_feat, robot_hidden, output_feat)
+
         # ST-GCNN layers
         self.st_gcns = nn.ModuleList()
         self.st_gcns.append(st_gcn(input_feat, output_feat, (kernel_size, seq_len)))
         for _ in range(1, self.n_stgcnn):
             self.st_gcns.append(st_gcn(output_feat, output_feat, (kernel_size, seq_len)))
 
-        # TXP-CNN layers
+        # TXP-CNN layers: time steps are the channels, pedestrian steps then robot steps
         self.tpcnns = nn.ModuleList()
         self.tpcnns.append(nn.Conv2d(seq_len + seq_len, pred_seq_len, kernel_size=3, padding=1))
         for _ in range(1, self.n_txpcnn):
@@ -259,46 +246,38 @@ class social_stgcnn(nn.Module):
         for _ in range(self.n_txpcnn):
             self.prelus.append(nn.PReLU())
 
-        self.conv1 = nn.Conv2d(pred_seq_len+pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
+        # Fusion of the predicted steps with the robot's planned steps
+        self.conv1 = nn.Conv2d(pred_seq_len + pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
         self.prelu = nn.PReLU()
 
+    def _check_robot_path(self, v, robot_trajectory):
+        expected = (v.shape[0], self.input_feat, self.seq_len + self.pred_seq_len)
+        if tuple(robot_trajectory.shape) != expected:
+            raise ValueError(
+                f"robot_trajectory must have shape (batch, coords, obs + pred steps) = {expected}, "
+                f"got {tuple(robot_trajectory.shape)}")
+
     def forward(self, v, a, robot_trajectory):
-        # Process robot trajectory through Bi-LSTM for entire sequence length (seq_len + pred_seq_len)
-        robot_encodings = self.bigru(robot_trajectory)
-        bi = self.bilstm(robot_trajectory)
-        # robot_encodings = self.birnn(robot_trajectory)
-        # Split robot encodings into past (seq_len) and future (pred_seq_len) parts
-        robot_past_encodings = robot_encodings[:, :self.seq_len, :]
-        robot_past_encodings = robot_past_encodings.view(robot_past_encodings.shape[0],robot_past_encodings.shape[2],robot_past_encodings.shape[1])
-        robot_future_encodings = robot_encodings[:, self.seq_len:, :]
-        robot_future_encodings = robot_future_encodings.view(robot_future_encodings.shape[0],robot_future_encodings.shape[2],robot_future_encodings.shape[1])
+        self._check_robot_path(v, robot_trajectory)
+        robot_steps = self.robot_encoder(robot_trajectory)  # (N, T_obs + T_pred, F)
+        robot_past = robot_steps[:, :self.seq_len].permute(0, 2, 1)  # (N, F, T_obs)
+        robot_future = robot_steps[:, self.seq_len:]  # (N, T_pred, F)
 
-        # Process pedestrian trajectory through ST-GCNN
         for k in range(self.n_stgcnn):
-            v, a = self.st_gcns[k](v, a)
+            v, a = self.st_gcns[k](v, a)  # (N, F, T_obs, V)
 
-        # Concatenate ST-GCNN output with past robot encodings
-        combined_features = torch.cat((v, robot_past_encodings.unsqueeze(3).repeat(1, 1, 1, v.size(3))), dim=2)
-
-        x = combined_features
-        x = x.view(x.shape[0],x.shape[2],x.shape[1],x.shape[3])
+        # Every pedestrian gets the same robot encoding.
+        num_peds = v.shape[3]
+        robot_past = robot_past.unsqueeze(3).expand(-1, -1, -1, num_peds)
+        x = torch.cat((v, robot_past), dim=2)  # (N, F, 2 * T_obs, V)
+        x = x.permute(0, 2, 1, 3)  # (N, 2 * T_obs, F, V): time steps become channels
 
         for k in range(self.n_txpcnn):
             x = self.prelus[k](self.tpcnns[k](x))
-        
-        # Final TXP-CNN output
-        final_output = self.tpcnn_output(x)
-        final_output = final_output.view(final_output.shape[0],final_output.shape[2],final_output.shape[1],final_output.shape[3])
+        x = self.tpcnn_output(x)  # (N, T_pred, F, V)
 
-        # Add future robot encodings to the final output
-        # final_output += robot_future_encodings.unsqueeze(3).repeat(1,1,1,final_output.size(3))
-        final_output=torch.cat((final_output, robot_future_encodings.unsqueeze(3).repeat(1,1,1,final_output.size(3))), dim=2)
-        # print("FInal_output:", final_output.shape)
-        final_output = final_output.view(final_output.shape[0],final_output.shape[2],final_output.shape[1],final_output.shape[3])
-
-        # Additional processing layers
-        x = self.prelu(self.conv1(final_output))
-        x = self.conv2(x)
-        x = x.view(x.shape[0],x.shape[2],x.shape[1],x.shape[3])
-        return x, a
+        robot_future = robot_future.unsqueeze(3).expand(-1, -1, -1, num_peds)
+        x = torch.cat((x, robot_future), dim=1)  # (N, 2 * T_pred, F, V)
+        x = self.conv2(self.prelu(self.conv1(x)))  # (N, T_pred, F, V)
+        return x.permute(0, 2, 1, 3), a  # (N, F, T_pred, V)
