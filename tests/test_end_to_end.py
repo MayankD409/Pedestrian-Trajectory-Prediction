@@ -5,6 +5,7 @@ repo (datasets/<name>/{train,val,test}/), with 6 observed and 10 predicted
 steps so that any hardcoded 8/12/20 shows up.
 """
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -68,7 +69,7 @@ def test_training_saves_a_checkpoint(trained_dir):
 def test_evaluation_runs_end_to_end(trained_dir):
     result = run_script("test.py", "--samples", 3, "--plot_dir", "plots", cwd=trained_dir)
     assert result.returncode == 0, explain(result)
-    assert TAG in result.stdout
+    assert re.search(rf"{TAG}\s+toy\s+robot-gru\s", result.stdout)  # checkpoint, dataset, model
     for column in ("ADE", "FDE", "collisions", "ms/scene"):
         assert column in result.stdout, column
     assert list((trained_dir / "plots").glob(f"{TAG}*.png"))
@@ -78,6 +79,17 @@ def test_evaluation_without_checkpoints_says_what_is_missing(tmp_path):
     result = run_script("test.py", cwd=tmp_path)
     assert result.returncode != 0
     assert "No checkpoints" in result.stderr
+
+
+def test_the_no_robot_baseline_trains_and_evaluates(tmp_path_factory):
+    work = toy_workdir(tmp_path_factory, "baseline")
+    result = train(work, "--num_epochs", 1, "--no_robot", "--tag", "toy-baseline")
+    assert result.returncode == 0, explain(result)
+    assert "Skipping the TensorBoard model graph" not in result.stderr, explain(result)
+    result = run_script("test.py", "--samples", 2, "--plot_dir", "plots", cwd=work)
+    assert result.returncode == 0, explain(result)
+    assert re.search(r"toy-baseline\s+toy\s+baseline\s", result.stdout), explain(result)
+    assert "does not read the robot" in result.stdout  # the alternative plan cannot move it
 
 
 @pytest.mark.parametrize("robot_rnn", ["lstm", "rnn"])
