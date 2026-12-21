@@ -237,6 +237,10 @@ class social_stgcnn(nn.Module):
     output before two fusion convolutions. Only differences between positions
     reach the network, so shifting the whole scene changes nothing.
 
+    With robot_branch=False it is the no-robot baseline: the same layers
+    without the robot's channels. It takes the same arguments, so the scripts
+    call both models alike, and ignores robot_trajectory and obs_traj.
+
     Shape:
         - v: pedestrian graph (steps between observed positions) in (N, C, T_obs, V) format
         - a: adjacency in (T_obs, V, V) format, shared by the batch
@@ -247,14 +251,19 @@ class social_stgcnn(nn.Module):
 
     def __init__(self, n_stgcnn, n_txpcnn, input_feat=2, output_feat=5,
                  seq_len=8, pred_seq_len=12, kernel_size=3,
-                 robot_rnn="gru", robot_hidden=None):
+                 robot_rnn="gru", robot_hidden=None, robot_branch=True):
         super(social_stgcnn, self).__init__()
         self.n_stgcnn = n_stgcnn
         self.n_txpcnn = n_txpcnn
         self.input_feat = input_feat
         self.seq_len = seq_len
         self.pred_seq_len = pred_seq_len
-        self.robot_encoder = RobotPathEncoder(robot_rnn, input_feat, robot_hidden, output_feat)
+        self.robot_branch = robot_branch
+        if robot_branch:
+            self.robot_encoder = RobotPathEncoder(robot_rnn, input_feat, robot_hidden, output_feat)
+        # Channels the robot adds: one per observed step before the TXP-CNN,
+        # one per planned step before the fusion convolutions.
+        robot_obs, robot_pred = (seq_len, pred_seq_len) if robot_branch else (0, 0)
 
         # ST-GCNN layers
         self.st_gcns = nn.ModuleList()
@@ -264,7 +273,7 @@ class social_stgcnn(nn.Module):
 
         # TXP-CNN layers: time steps are the channels, pedestrian steps then robot steps
         self.tpcnns = nn.ModuleList()
-        self.tpcnns.append(nn.Conv2d(seq_len + seq_len, pred_seq_len, kernel_size=3, padding=1))
+        self.tpcnns.append(nn.Conv2d(seq_len + robot_obs, pred_seq_len, kernel_size=3, padding=1))
         for _ in range(1, self.n_txpcnn):
             self.tpcnns.append(nn.Conv2d(pred_seq_len, pred_seq_len, kernel_size=3, padding=1))
         self.tpcnn_output = nn.Conv2d(pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
@@ -274,7 +283,7 @@ class social_stgcnn(nn.Module):
             self.prelus.append(nn.PReLU())
 
         # Fusion of the predicted steps with the robot's planned steps
-        self.conv1 = nn.Conv2d(pred_seq_len + pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
+        self.conv1 = nn.Conv2d(pred_seq_len + robot_pred, pred_seq_len, kernel_size=3, padding=1)
         self.conv2 = nn.Conv2d(pred_seq_len, pred_seq_len, kernel_size=3, padding=1)
         self.prelu = nn.PReLU()
 
@@ -298,21 +307,24 @@ class social_stgcnn(nn.Module):
         return steps.unflatten(0, (batch, num_peds)).permute(0, 3, 2, 1)
 
     def forward(self, v, a, robot_trajectory, obs_traj):
-        self._check_inputs(v, robot_trajectory, obs_traj)
-        robot_steps = self._encode_robot(robot_trajectory, obs_traj)  # (N, F, T_obs + T_pred, V)
-        robot_past = robot_steps[:, :, :self.seq_len]  # (N, F, T_obs, V)
-        robot_future = robot_steps[:, :, self.seq_len:].permute(0, 2, 1, 3)  # (N, T_pred, F, V)
+        if self.robot_branch:
+            self._check_inputs(v, robot_trajectory, obs_traj)
+            robot_steps = self._encode_robot(robot_trajectory, obs_traj)  # (N, F, T_obs + T_pred, V)
 
         for k in range(self.n_stgcnn):
             v, a = self.st_gcns[k](v, a)  # (N, F, T_obs, V)
 
-        x = torch.cat((v, robot_past), dim=2)  # (N, F, 2 * T_obs, V)
-        x = x.permute(0, 2, 1, 3)  # (N, 2 * T_obs, F, V): time steps become channels
+        x = v
+        if self.robot_branch:
+            x = torch.cat((x, robot_steps[:, :, :self.seq_len]), dim=2)  # (N, F, 2 * T_obs, V)
+        x = x.permute(0, 2, 1, 3)  # (N, steps, F, V): time steps become channels
 
         for k in range(self.n_txpcnn):
             x = self.prelus[k](self.tpcnns[k](x))
         x = self.tpcnn_output(x)  # (N, T_pred, F, V)
 
-        x = torch.cat((x, robot_future), dim=1)  # (N, 2 * T_pred, F, V)
+        if self.robot_branch:
+            robot_future = robot_steps[:, :, self.seq_len:].permute(0, 2, 1, 3)  # (N, T_pred, F, V)
+            x = torch.cat((x, robot_future), dim=1)  # (N, 2 * T_pred, F, V)
         x = self.conv2(self.prelu(self.conv1(x)))  # (N, T_pred, F, V)
         return x.permute(0, 2, 1, 3), a  # (N, F, T_pred, V)

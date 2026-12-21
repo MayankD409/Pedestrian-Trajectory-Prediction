@@ -5,7 +5,7 @@
 # THIRD_PARTY_NOTICES.md.
 #
 # Added in this repository: the robot path and the pedestrians' positions
-# passed to the model, --robot_rnn, --seed and TensorBoard logging.
+# passed to the model, --robot_rnn, --no_robot, --seed and TensorBoard logging.
 
 import os
 
@@ -47,6 +47,8 @@ parser.add_argument('--n_txpcnn', type=int, default=3, help='Number of TXPCNN la
 parser.add_argument('--kernel_size', type=int, default=3)
 parser.add_argument('--robot_rnn', default='gru', choices=sorted(ROBOT_RNNS),
                     help='bidirectional RNN that encodes the robot path')
+parser.add_argument('--no_robot', action='store_true',
+                    help='switch the robot branch off: the no-robot baseline')
 
 #Data specifc paremeters
 parser.add_argument('--obs_seq_len', type=int, default=8)
@@ -129,7 +131,8 @@ loader_val = DataLoader(
 model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
                       input_feat=args.input_size, output_feat=args.output_size, 
                       seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
-                      kernel_size=args.kernel_size, robot_rnn=args.robot_rnn)
+                      kernel_size=args.kernel_size, robot_rnn=args.robot_rnn,
+                      robot_branch=not args.no_robot)
 
 # Log the model graph, traced on a real scene so its shapes follow the data and
 # args. Trace in eval mode, so the BatchNorm statistics are left alone, and

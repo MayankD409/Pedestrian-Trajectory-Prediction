@@ -10,7 +10,7 @@ import pytest
 import torch
 from torch import nn
 
-from model import social_stgcnn
+from model import ROBOT_INPUT, social_stgcnn
 from utils import TrajectoryDataset
 
 REPO = Path(__file__).resolve().parents[1]
@@ -121,6 +121,34 @@ def test_the_person_seen_in_the_most_frames_stands_in_for_the_robot(tmp_path):
     np.testing.assert_allclose(obs_traj[:, :, 0].numpy(), [[5.0, 0.0], [0.0, 6.0]], atol=1e-4)
 
 
+def test_the_stand_in_is_never_a_prediction_target(tmp_path):
+    # Person 1 stands in for the robot while seen in all 20 frames of a window;
+    # once they leave, person 2 takes over. Whoever stands in must not also be
+    # one of the people whose future the model is asked for.
+    people = {
+        1: ((0.0, 0.0), (0.3, 0.0), 0, 21),
+        2: ((1.0, 1.0), (0.1, 0.2), 0, 29),
+        3: ((5.0, 0.0), (0.0, 0.3), 0, 29),
+        4: ((0.0, 6.0), (0.2, -0.1), 0, 29),
+        5: ((9.0, 9.0), (-0.3, -0.1), 0, 29),
+    }
+    dataset = write_scene(tmp_path, people)
+
+    def path(person, first_frame):
+        start, step, _, _ = people[person]
+        frames = np.arange(first_frame, first_frame + OBS_LEN + PRED_LEN)
+        return np.add(start, np.outer(frames, step)).T  # (xy, steps)
+
+    assert len(dataset) == 11  # windows starting at frames 0 to 10
+    for first_frame, scene in enumerate(dataset):
+        obs_traj, pred_traj, robot_traj = scene[0], scene[1], scene[10]
+        stand_in = 1 if first_frame <= 2 else 2  # person 1's last frame is 21
+        np.testing.assert_allclose(robot_traj.numpy(), path(stand_in, first_frame), atol=1e-4)
+        scored = torch.cat((obs_traj, pred_traj), dim=2).numpy()  # (peds, xy, steps)
+        assert len(scored) == (4 if stand_in == 1 else 3)  # once partly seen, person 1 is dropped
+        assert not any(np.allclose(person, path(stand_in, first_frame), atol=1e-4) for person in scored)
+
+
 def checkpoint_args(**fields):
     """Training arguments as train.py pickles them, without what later versions add."""
     return argparse.Namespace(dataset="toy", n_stgcnn=1, n_txpcnn=3, input_size=2, output_size=5,
@@ -144,6 +172,64 @@ def test_checkpoints_whose_robot_branch_read_world_coordinates_are_refused(tmp_p
     path = write_checkpoint(tmp_path / "before", checkpoint_args(), net)
     with pytest.raises(SystemExit, match="world coordinates"):
         evaluation.load_checkpoint(path)
+
+
+def test_the_robot_model_and_the_baseline_score_the_same_pedestrians(tmp_path, monkeypatch):
+    # test.py builds each checkpoint's test split from its saved arguments.
+    # With the robot branch on or off, that must give the same windows and the
+    # same people, the stand-in left out of both.
+    monkeypatch.chdir(tmp_path)  # test.py reads datasets/<name>/test from where it runs
+    write_scene(tmp_path / "datasets" / "toy" / "test", everyone({
+        1: ((0.0, 0.0), (0.3, 0.0)),     # the robot stand-in
+        2: ((0.0, 3.0), (0.3, 0.1)),
+        3: ((8.0, 0.0), (-0.2, 0.2)),
+        4: ((2.0, 8.0), (0.1, -0.3)),
+    }))
+    targets, results = {}, {}
+    for name, robot_branch in (("robot", True), ("baseline", False)):
+        net = social_stgcnn(n_stgcnn=1, n_txpcnn=3, seq_len=OBS_LEN, pred_seq_len=PRED_LEN,
+                            robot_branch=robot_branch)
+        saved = checkpoint_args(robot_input=ROBOT_INPUT, no_robot=not robot_branch)
+        args, model = evaluation.load_checkpoint(write_checkpoint(tmp_path / name, saved, net))
+        dataset = evaluation.load_test_split(args)
+        targets[name] = dataset.pred_traj
+        results[name] = evaluation.evaluate(model, dataset, OBS_LEN, samples=2, collision_dist=0.2)
+    assert torch.equal(targets["robot"], targets["baseline"])
+    assert results["robot"]["scenes"] == results["baseline"]["scenes"] > 0
+    assert results["robot"]["peds"] == results["baseline"]["peds"] == 3 * results["robot"]["scenes"]
+
+
+def result_row(dataset, model, seed, ade, fde, peds=10):
+    """One evaluated checkpoint, as test.py's main() collects them."""
+    return {"checkpoint": f"{dataset}-{model}-s{seed}", "dataset": dataset, "model": model, "seed": seed,
+            "scenes": 4, "peds": peds, "ade": ade, "fde": fde}
+
+
+def test_runs_are_averaged_over_seeds_and_compared_with_the_baseline():
+    rows = [result_row("eth", "baseline", 0, 1.0, 2.0), result_row("eth", "baseline", 1, 1.2, 2.2),
+            result_row("eth", "robot-gru", 0, 0.9, 1.9), result_row("eth", "robot-gru", 1, 0.9, 1.7),
+            result_row("zara1", "baseline", 0, 0.5, 1.0), result_row("zara1", "robot-gru", 0, 0.6, 1.0)]
+    summary = {(entry["dataset"], entry["model"]): entry for entry in evaluation.summarize(rows)}
+    eth = summary["eth", "robot-gru"]
+    assert eth["runs"] == 2
+    assert (eth["ade"], eth["fde"]) == (pytest.approx(0.9), pytest.approx(1.8))
+    assert summary["eth", "baseline"]["ade_sd"] == pytest.approx(0.1414, abs=1e-4)
+    assert summary["zara1", "baseline"]["ade_sd"] is None  # one run: no spread to report
+    assert eth["ade_change"] == pytest.approx(0.9 / 1.1 - 1)  # 18% lower than the baseline
+    assert summary["zara1", "robot-gru"]["ade_change"] == pytest.approx(0.2)  # 20% higher
+    assert summary["eth", "baseline"]["ade_change"] is None
+    # Each split counts once in the mean, however many runs it has.
+    mean = summary["mean", "robot-gru"]
+    assert (mean["ade"], mean["fde"]) == (pytest.approx(0.75), pytest.approx(1.4))
+    assert mean["ade_change"] == pytest.approx(0.75 / 0.8 - 1)
+
+
+def test_models_that_scored_different_pedestrians_are_not_compared():
+    rows = [result_row("eth", "baseline", 0, 1.0, 2.0, peds=10),
+            result_row("eth", "robot-gru", 0, 0.9, 1.9, peds=12)]
+    summary = {(entry["dataset"], entry["model"]): entry for entry in evaluation.summarize(rows)}
+    assert summary["eth", "robot-gru"]["ade_change"] is None
+    assert "different pedestrians" in summary["eth", "robot-gru"]["note"]
 
 
 def test_the_alternative_plan_keeps_the_past_and_ends_at_the_goal():

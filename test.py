@@ -15,6 +15,9 @@ For each checkpoint directory (args.pkl and val_best.pth) this prints:
               --collision_dist of the robot at the same step, and the same
               share for the ground truth
   ms/scene    median time of one forward pass (one scene) on this machine
+With several checkpoints it then averages each model's runs on each split over
+their seeds, and gives each robot model's change against the no-robot baseline
+(train.py --no_robot) on the same split.
 With --plot_dir it also saves one test scene per checkpoint: what the model
 predicts for the robot's real plan, and for a plan that heads straight for
 the first pedestrian's final position.
@@ -43,6 +46,9 @@ from collision import DEFAULT_COLLISION_DIST, check_collision
 from metrics import ade, fde, nodes_rel_to_nodes_abs, seq_to_nodes
 from model import ROBOT_INPUT, social_stgcnn
 from utils import TrajectoryDataset
+
+BASELINE = 'baseline'  # what the tables call a model trained with --no_robot
+METRICS = ('ade', 'fde')
 
 
 def parse_args(argv=None):
@@ -78,14 +84,16 @@ def load_checkpoint(path):
     # code, so only evaluate checkpoints you made or trust.
     with open(os.path.join(path, 'args.pkl'), 'rb') as f:
         args = pickle.load(f)
-    if getattr(args, 'robot_input', None) != ROBOT_INPUT:
+    robot_branch = not getattr(args, 'no_robot', False)
+    if robot_branch and getattr(args, 'robot_input', None) != ROBOT_INPUT:
         # The weights would load: the shapes did not change, only what they mean.
         raise SystemExit(f'{path}: its robot branch was trained on the robot\'s world coordinates, '
                          'before it read the path relative to each pedestrian. Retrain it with train.py.')
     model = social_stgcnn(n_stgcnn=args.n_stgcnn, n_txpcnn=args.n_txpcnn,
                           input_feat=args.input_size, output_feat=args.output_size,
                           seq_len=args.obs_seq_len, pred_seq_len=args.pred_seq_len,
-                          kernel_size=args.kernel_size, robot_rnn=getattr(args, 'robot_rnn', 'gru'))
+                          kernel_size=args.kernel_size, robot_rnn=getattr(args, 'robot_rnn', 'gru'),
+                          robot_branch=robot_branch)
     weights = torch.load(os.path.join(path, 'val_best.pth'), map_location='cpu', weights_only=True)
     try:
         model.load_state_dict(weights)
@@ -93,6 +101,13 @@ def load_checkpoint(path):
         raise SystemExit(f'{path}: the saved weights do not fit the current model '
                          f'(saved before the robot-branch fix?). Retrain it with train.py.\n{err}')
     return args, model.eval()
+
+
+def model_name(args):
+    """What the tables call a checkpoint's model: the baseline, or robot-<encoder>."""
+    if getattr(args, 'no_robot', False):
+        return BASELINE
+    return f"robot-{getattr(args, 'robot_rnn', 'gru')}"
 
 
 def load_test_split(args):
@@ -205,19 +220,96 @@ def plot(model, dataset, opts, name, obs_len):
     print(f'  saved {path}; the alternative plan moved the predicted end points by {shift:.2f} m on average')
 
 
+def summarize(rows):
+    """Average each model's runs on each split over their seeds, and compare with the baseline.
+
+    Returns one entry per (dataset, model), then one per model with dataset
+    'mean': the mean over the splits every model ran on, each split counted
+    once. An entry holds the number of runs, the mean ADE and FDE, their
+    standard deviation over the runs (None for one run) and, for robot models,
+    ade_change and fde_change: the relative change against the baseline,
+    negative for lower error. The change is None when there is no baseline to
+    compare with, or when the two did not score the same pedestrians.
+    """
+    entries = _average_over_seeds(rows)
+    entries.update(_mean_over_splits(entries))
+    for entry in entries.values():
+        _compare_with_baseline(entry, entries, rows)
+    return list(entries.values())
+
+
+def _average_over_seeds(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault((row['dataset'], row['model']), []).append(row)
+    entries = {}
+    for (dataset, model), group in sorted(groups.items()):
+        entry = entries[dataset, model] = {'dataset': dataset, 'model': model, 'runs': len(group)}
+        for metric in METRICS:
+            values = [row[metric] for row in group]
+            entry[metric] = statistics.mean(values)
+            entry[f'{metric}_sd'] = statistics.stdev(values) if len(values) > 1 else None
+    return entries
+
+
+def _mean_over_splits(entries):
+    models = sorted({model for _, model in entries})
+    splits = sorted({dataset for dataset, _ in entries})
+    shared = [split for split in splits if all((split, model) in entries for model in models)]
+    if not shared:
+        return {}
+    means = {}
+    for model in models:
+        means['mean', model] = {'dataset': 'mean', 'model': model, 'runs': None, 'splits': shared}
+        for metric in METRICS:
+            means['mean', model][metric] = statistics.mean(entries[split, model][metric] for split in shared)
+            means['mean', model][f'{metric}_sd'] = None
+    return means
+
+
+def _compare_with_baseline(entry, entries, rows):
+    entry.update({f'{metric}_change': None for metric in METRICS}, note='')
+    baseline = entries.get((entry['dataset'], BASELINE))
+    if entry['model'] == BASELINE or baseline is None:
+        return
+    for split in entry.get('splits', [entry['dataset']]):
+        scored = {(row['scenes'], row['peds']) for row in rows
+                  if row['dataset'] == split and row['model'] in (entry['model'], BASELINE)}
+        if len(scored) != 1:
+            entry['note'] = 'scored different pedestrians from the baseline: not compared'
+            return
+    for metric in METRICS:
+        entry[f'{metric}_change'] = entry[metric] / baseline[metric] - 1
+
+
 def print_table(rows):
-    header = f"{'checkpoint':<28} {'dataset':<8} {'scenes':>6} {'peds':>6} {'ADE':>6} {'FDE':>6}" \
-             f" {'collisions pred/truth':>22} {'ms/scene':>9}"
+    header = f"{'checkpoint':<28} {'dataset':<8} {'model':<10} {'seed':>4} {'scenes':>6} {'peds':>6}" \
+             f" {'ADE':>6} {'FDE':>6} {'collisions pred/truth':>22} {'ms/scene':>9}"
     print('\n' + header)
-    for name, dataset, r in rows:
+    for r in rows:
         collisions = f"{r['sample_collisions']:.1%} / {r['truth_collisions']:.1%}"
-        print(f"{name:<28} {dataset:<8} {r['scenes']:>6} {r['peds']:>6} {r['ade']:>6.3f} {r['fde']:>6.3f}"
-              f" {collisions:>22} {r['ms']:>9.2f}")
-    if len(rows) > 1:
-        print(f"{'mean':<28} {'':<8} {'':>6} {'':>6} {np.mean([r['ade'] for *_, r in rows]):>6.3f}"
-              f" {np.mean([r['fde'] for *_, r in rows]):>6.3f}")
+        seed = '' if r['seed'] is None else r['seed']
+        print(f"{r['checkpoint']:<28} {r['dataset']:<8} {r['model']:<10} {seed:>4} {r['scenes']:>6}"
+              f" {r['peds']:>6} {r['ade']:>6.3f} {r['fde']:>6.3f} {collisions:>22} {r['ms']:>9.2f}")
     print('ADE/FDE in metres, best of the sampled futures. Collisions: share of sampled futures (pred) and of'
           ' ground-truth futures (truth) with a pedestrian within the collision distance of the robot.')
+    if len(rows) > 1:
+        print_summary(summarize(rows))
+
+
+def print_summary(summary):
+    print(f"\n{'dataset':<8} {'model':<10} {'runs':>4} {'ADE':<14} {'FDE':<14} {'ADE change':>10} {'FDE change':>10}")
+    for entry in summary:
+        cells = [f"{entry['dataset']:<8} {entry['model']:<10} {entry['runs'] or '':>4}"]
+        for metric in METRICS:
+            spread = '' if entry[f'{metric}_sd'] is None else f" ± {entry[f'{metric}_sd']:.3f}"
+            cells.append(f"{entry[metric]:.3f}{spread}".ljust(14))
+        for metric in METRICS:
+            change = entry[f'{metric}_change']
+            cells.append(f"{'' if change is None else format(change, '+.1%'):>10}")
+        print((' '.join(cells) + (f"  ({entry['note']})" if entry['note'] else '')).rstrip())
+    print('Mean ± standard deviation over the runs (seeds) of each model on each split; mean: over the splits'
+          ' every model ran on, each counted once. Change: against the baseline, negative for lower error.')
 
 
 def main(argv=None):
@@ -236,8 +328,9 @@ def main(argv=None):
               f'({args.obs_seq_len} observed, {args.pred_seq_len} predicted steps)')
         dataset = load_test_split(args)
         torch.manual_seed(opts.seed)
-        rows.append((name, args.dataset, evaluate(model, dataset, args.obs_seq_len,
-                                                  opts.samples, opts.collision_dist)))
+        result = evaluate(model, dataset, args.obs_seq_len, opts.samples, opts.collision_dist)
+        rows.append({'checkpoint': name, 'dataset': args.dataset, 'model': model_name(args),
+                     'seed': getattr(args, 'seed', None), **result})
         if opts.plot_dir:
             plot(model, dataset, opts, name, args.obs_seq_len)
     print_table(rows)

@@ -155,3 +155,35 @@ def test_every_parameter_is_trained(kind):
     bivariate_loss(out.permute(0, 2, 3, 1).squeeze(0), target).backward()
     untrained = [name for name, p in net.named_parameters() if p.grad is None]
     assert untrained == []
+
+
+def test_the_baseline_does_not_read_the_robot():
+    v, a, robot, positions = scene()
+    net = make_model(robot_branch=False)
+    with torch.no_grad():
+        out, _ = net(v, a, robot, positions)
+        elsewhere, _ = net(v, a, torch.randn_like(robot), positions + 4.0)
+    assert out.shape == (1, 5, 12, 3)
+    assert torch.equal(out, elsewhere)
+    assert not [name for name, _ in net.named_parameters() if "robot" in name]
+
+
+def test_the_baseline_keeps_every_layer_but_the_robot_channels():
+    # The same layers as the robot-aware model, so a gap between the two comes
+    # from the robot's path, not from two extra convolutions.
+    robot_aware = {name: p.shape for name, p in make_model().named_parameters()}
+    baseline = {name: p.shape for name, p in make_model(robot_branch=False).named_parameters()}
+    assert set(baseline) == {name for name in robot_aware if not name.startswith("robot_encoder.")}
+    changed = {name for name in baseline if baseline[name] != robot_aware[name]}
+    assert changed == {"tpcnns.0.weight", "conv1.weight"}
+    # Input channels: the 8 observed steps without the robot's 8, the 12
+    # predicted steps without the robot's 12 planned ones.
+    assert baseline["tpcnns.0.weight"][1] == 8 and baseline["conv1.weight"][1] == 12
+
+
+def test_every_parameter_of_the_baseline_is_trained():
+    v, a, robot, positions = scene()
+    net = make_model(robot_branch=False).train()
+    out, _ = net(v, a, robot, positions)
+    bivariate_loss(out.permute(0, 2, 3, 1).squeeze(0), torch.randn(12, 3, 2)).backward()
+    assert [name for name, p in net.named_parameters() if p.grad is None] == []
